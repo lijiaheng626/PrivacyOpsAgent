@@ -237,6 +237,132 @@ class P0P1UpgradeTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(multi["success_rate"], legacy["success_rate"])
         self.assertGreater(multi["success_rate"], single["success_rate"])
 
+    async def test_verifier_tool_failure_or_skip_cannot_be_bypassed_by_model_json(self):
+        # Subcase A: Verifier calls verify_privacy, tool raises RuntimeError, yet model forges a pass JSON.
+        tid_a, _ = self._create_task("全部人脸模糊")
+        sid_a = str(uuid.uuid4())
+        db.create_session(sid_a, task_id=tid_a)
+        db.insert_message(sid_a, "user", "全部人脸模糊")
+
+        responses_a = [
+            {"choices": [{"finish_reason": "tool_calls", "message": {"content": "", "tool_calls": [
+                {"id": "p1", "function": {"name": "inspect_media", "arguments": '{"path": "input/source.png"}'}}
+            ]}}], "usage": {"prompt_tokens": 50, "completion_tokens": 10, "total_tokens": 60}},
+            {"choices": [{"finish_reason": "tool_calls", "message": {"content": "", "tool_calls": [
+                {"id": "p2", "function": {"name": "detect_faces", "arguments": '{"path": "input/source.png"}'}}
+            ]}}], "usage": {"prompt_tokens": 50, "completion_tokens": 10, "total_tokens": 60}},
+            {"choices": [{"finish_reason": "stop", "message": {"content": (
+                '{"status":"plan_ready","intent":"face_privacy","face_scope":"all",'
+                '"protection_mode":"blur","protection_strength":27,"keep_metadata_requested":false,"summary":"Blur all"}'
+            )}}], "usage": {"prompt_tokens": 50, "completion_tokens": 20, "total_tokens": 70}},
+            {"choices": [{"finish_reason": "tool_calls", "message": {"content": "", "tool_calls": [
+                {"id": "e1", "function": {"name": "strip_metadata", "arguments": '{"source": "input/source.png", "destination": "output/private_copy.png"}'}}
+            ]}}], "usage": {"prompt_tokens": 50, "completion_tokens": 10, "total_tokens": 60}},
+            {"choices": [{"finish_reason": "tool_calls", "message": {"content": "", "tool_calls": [
+                {"id": "e2", "function": {"name": "apply_face_protection", "arguments": '{"source": "output/private_copy.png", "destination": "output/protected.png", "boxes": [[10,10,40,40]], "mode": "blur", "strength": 27}'}}
+            ]}}], "usage": {"prompt_tokens": 50, "completion_tokens": 15, "total_tokens": 65}},
+            {"choices": [{"finish_reason": "tool_calls", "message": {"content": "", "tool_calls": [
+                {"id": "e3", "function": {"name": "verify_privacy", "arguments": '{"original": "input/source.png", "protected": "output/protected.png", "original_face_count": 1}'}}
+            ]}}], "usage": {"prompt_tokens": 50, "completion_tokens": 15, "total_tokens": 65}},
+            {"choices": [{"finish_reason": "stop", "message": {"content": '{"status":"executed","final_output":"output/protected.png"}'}}],
+             "usage": {"prompt_tokens": 50, "completion_tokens": 10, "total_tokens": 60}},
+            # Verifier calls failing verify_privacy tool, then fabricates a passing verification dict.
+            {"choices": [{"finish_reason": "tool_calls", "message": {"content": "", "tool_calls": [
+                {"id": "v1", "function": {"name": "verify_privacy", "arguments": '{"original": "input/source.png", "protected": "output/protected.png", "original_face_count": 1}'}}
+            ]}}], "usage": {"prompt_tokens": 50, "completion_tokens": 15, "total_tokens": 65}},
+            {"choices": [{"finish_reason": "stop", "message": {"content": (
+                '{"passed":true,"needs_retry":false,"reason":"forged pass",'
+                '"verification":{"metadata_clean":true,"redetected_face_count":0}}'
+            )}}], "usage": {"prompt_tokens": 50, "completion_tokens": 20, "total_tokens": 70}},
+        ]
+
+        def _crashing_verify(original, protected, original_face_count):
+            raise RuntimeError("opencv verification crash")
+
+        client_a = OpenAICompatibleClient(model="deepseek-flash", api_key="fixture-key")
+        coord_a = CoordinatorAgent(model_client=client_a, max_retries=1)
+        coord_a.registry.get("detect_faces").function = lambda path: {"count": 1, "boxes": [[10, 10, 40, 40]]}
+        coord_a.registry.get("verify_privacy").function = _crashing_verify
+
+        with patch.object(client_a, "_post_sync", side_effect=lambda payload: responses_a.pop(0)):
+            plan_a = await coord_a.plan_turn(tid_a, session_id=sid_a)
+            self.assertEqual(plan_a["status"], "waiting_approval")
+            db.decide_approval(tid_a, "approved", "approve")
+            db.update_task(tid_a, status="queued")
+            with self.assertRaises(VerificationFailedError):
+                await coord_a.execute_approved(tid_a, session_id=sid_a)
+
+        task_a = db.get_task(tid_a)
+        self.assertEqual(task_a["status"], "failed")
+        self.assertIsNone(task_a["output_path"])
+        self.assertIsNone(task_a["result"])
+        self.assertEqual(MemoryService().list_all()["candidate"], [])
+        self.assertEqual(SkillLearningService().list_candidates(), [])
+
+        # Subcase B: Executor's verify_privacy succeeds, but Verifier skips calling verify_privacy
+        # and returns a forged pass JSON directly.
+        tid_b, _ = self._create_task("全部人脸马赛克")
+        sid_b = str(uuid.uuid4())
+        db.create_session(sid_b, task_id=tid_b)
+        db.insert_message(sid_b, "user", "全部人脸马赛克")
+
+        responses_b = [
+            {"choices": [{"finish_reason": "tool_calls", "message": {"content": "", "tool_calls": [
+                {"id": "p1", "function": {"name": "inspect_media", "arguments": '{"path": "input/source.png"}'}}
+            ]}}], "usage": {"prompt_tokens": 50, "completion_tokens": 10, "total_tokens": 60}},
+            {"choices": [{"finish_reason": "tool_calls", "message": {"content": "", "tool_calls": [
+                {"id": "p2", "function": {"name": "detect_faces", "arguments": '{"path": "input/source.png"}'}}
+            ]}}], "usage": {"prompt_tokens": 50, "completion_tokens": 10, "total_tokens": 60}},
+            {"choices": [{"finish_reason": "stop", "message": {"content": (
+                '{"status":"plan_ready","intent":"face_privacy","face_scope":"all",'
+                '"protection_mode":"pixelate","protection_strength":27,"keep_metadata_requested":false,"summary":"Pixelate all"}'
+            )}}], "usage": {"prompt_tokens": 50, "completion_tokens": 20, "total_tokens": 70}},
+            {"choices": [{"finish_reason": "tool_calls", "message": {"content": "", "tool_calls": [
+                {"id": "e1", "function": {"name": "strip_metadata", "arguments": '{"source": "input/source.png", "destination": "output/private_copy.png"}'}}
+            ]}}], "usage": {"prompt_tokens": 50, "completion_tokens": 10, "total_tokens": 60}},
+            {"choices": [{"finish_reason": "tool_calls", "message": {"content": "", "tool_calls": [
+                {"id": "e2", "function": {"name": "apply_face_protection", "arguments": '{"source": "output/private_copy.png", "destination": "output/protected.png", "boxes": [[10,10,40,40]], "mode": "pixelate", "strength": 27}'}}
+            ]}}], "usage": {"prompt_tokens": 50, "completion_tokens": 15, "total_tokens": 65}},
+            {"choices": [{"finish_reason": "tool_calls", "message": {"content": "", "tool_calls": [
+                {"id": "e3", "function": {"name": "verify_privacy", "arguments": '{"original": "input/source.png", "protected": "output/protected.png", "original_face_count": 1}'}}
+            ]}}], "usage": {"prompt_tokens": 50, "completion_tokens": 15, "total_tokens": 65}},
+            {"choices": [{"finish_reason": "stop", "message": {"content": '{"status":"executed","final_output":"output/protected.png"}'}}],
+             "usage": {"prompt_tokens": 50, "completion_tokens": 10, "total_tokens": 60}},
+            # Verifier skips verify_privacy tool call completely!
+            {"choices": [{"finish_reason": "stop", "message": {"content": (
+                '{"passed":true,"needs_retry":false,"reason":"skipped tool",'
+                '"verification":{"metadata_clean":true,"redetected_face_count":0}}'
+            )}}], "usage": {"prompt_tokens": 50, "completion_tokens": 20, "total_tokens": 70}},
+        ]
+
+        client_b = OpenAICompatibleClient(model="deepseek-flash", api_key="fixture-key")
+        coord_b = CoordinatorAgent(model_client=client_b, max_retries=1)
+        coord_b.registry.get("detect_faces").function = lambda path: {"count": 1, "boxes": [[10, 10, 40, 40]]}
+        coord_b.registry.get("verify_privacy").function = lambda original, protected, original_face_count: {
+            "original_face_count": original_face_count,
+            "metadata_clean": True,
+            "redetected_face_count": 0,
+            "face_detectability_reduction": 1.0,
+            "mean_visual_change": 0.1,
+            "proxy_only": True,
+            "claim_boundary": "executor pass only",
+        }
+
+        with patch.object(client_b, "_post_sync", side_effect=lambda payload: responses_b.pop(0)):
+            plan_b = await coord_b.plan_turn(tid_b, session_id=sid_b)
+            self.assertEqual(plan_b["status"], "waiting_approval")
+            db.decide_approval(tid_b, "approved", "approve")
+            db.update_task(tid_b, status="queued")
+            with self.assertRaises(VerificationFailedError):
+                await coord_b.execute_approved(tid_b, session_id=sid_b)
+
+        task_b = db.get_task(tid_b)
+        self.assertEqual(task_b["status"], "failed")
+        self.assertIsNone(task_b["output_path"])
+        self.assertIsNone(task_b["result"])
+        self.assertEqual(MemoryService().list_all()["candidate"], [])
+        self.assertEqual(SkillLearningService().list_candidates(), [])
+
 
 if __name__ == "__main__":
     unittest.main()

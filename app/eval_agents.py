@@ -663,6 +663,7 @@ def run_evaluation(
         "modes": results_by_mode,
         "notes": [
             "60-case synthetic control-plane evaluation comparing legacy_rules, single_agent, and multi_agent.",
+            "The single_agent (83.33%) -> multi_agent (100.00%) delta isolates closed-loop verification retry and fail-closed receipt gating on residual_face_retry; multi-agent role separation specifically provides pre-approval read-only tool isolation (Planner) and independent verification context (Verifier).",
             "Offline runs use deterministic RuleBasedModelClient (total_tokens=0); live LLM evaluation requires --llm --allow-external-api.",
             "Does not evaluate real-world OpenCV detection recall or adversarial deep face-recognition robustness.",
         ],

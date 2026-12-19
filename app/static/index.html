@@ -266,7 +266,8 @@
       try{
         const h=await api('/api/health');
         const taskMode=h.planner.mode==='llm' ? h.planner.model+'（外发文字与检测摘要）' : '本地规则';
-        $('#healthText').textContent='任务：'+taskMode+' · 对话：'+(h.session_mode==='llm'?'模型（外发上下文）':'本地规则');
+        const chatMode=h.session_mode==='llm' ? (h.session_model||'LLM')+'（虚拟路径脱敏，外发对话上下文）' : '本地规则';
+        $('#healthText').textContent='任务：'+taskMode+' · 对话：'+chatMode;
         $('#taskCount').textContent=h.stats.tasks; $('#doneCount').textContent=h.stats.completed; $('#waitCount').textContent=h.stats.waiting_approval; $('#callCount').textContent=h.stats.tool_calls;
       }catch(e){ $('#healthText').textContent='本地服务未连接'; }
     }

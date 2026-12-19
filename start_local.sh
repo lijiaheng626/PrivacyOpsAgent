@@ -12,8 +12,12 @@ case "${1:-}" in
     export PRIVACYOPS_USE_AGENTOPS=1
     export PRIVACYOPS_PLANNER=rules  # Keep conversation context local.
     ;;
+  --agentops-all)
+    export PRIVACYOPS_USE_AGENTOPS=1
+    export PRIVACYOPS_PLANNER=llm
+    ;;
   "") ;;
-  *) echo "用法: bash start_local.sh [--agentops]" >&2; exit 2 ;;
+  *) echo "用法: bash start_local.sh [--agentops | --agentops-all]" >&2; exit 2 ;;
 esac
 
 mkdir -p "$PROJECT_DIR/data" "$PROJECT_DIR/workspaces" "$PROJECT_DIR/benchmarks"
@@ -37,7 +41,17 @@ fi
 cd "$PROJECT_DIR"
 if [[ "${PRIVACYOPS_USE_AGENTOPS:-}" == 1 ]]; then
   "$VENV_DIR/bin/python" -c 'from app.model_gateway import agentops_key; agentops_key()'
-  echo "图像任务接入 DeepSeek（目标文字和检测摘要将外发，按请求计费）；多 Agent 对话仍使用本地规则。"
+  if [[ "${PRIVACYOPS_PLANNER:-rules}" == "llm" ]]; then
+    echo "任务与多 Agent 对话均接入 DeepSeek（虚拟路径脱敏，目标文字与摘要将外发，按请求计费）。"
+  else
+    echo "图像任务接入 DeepSeek（目标文字和检测摘要将外发，按请求计费）；多 Agent 对话仍使用本地规则。"
+  fi
+elif [[ "${PRIVACYOPS_PLANNER:-rules}" == "llm" ]]; then
+  if [[ -z "${PRIVACYOPS_LLM_API_KEY:-}" || -z "${PRIVACYOPS_LLM_MODEL:-}" ]]; then
+    echo "错误：PRIVACYOPS_PLANNER=llm 需要同时设置 PRIVACYOPS_LLM_API_KEY 和 PRIVACYOPS_LLM_MODEL。" >&2
+    exit 1
+  fi
+  echo "已启用自定义 LLM 模式（${PRIVACYOPS_LLM_MODEL}）：任务与多 Agent 对话均调用外部模型（按请求计费）。"
 fi
 nohup "$VENV_DIR/bin/python" -m uvicorn app.main:app --host 127.0.0.1 --port "$PORT" > "$LOG_FILE" 2>&1 &
 SERVER_PID=$!

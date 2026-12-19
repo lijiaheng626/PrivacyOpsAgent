@@ -399,22 +399,35 @@ class CoordinatorAgent:
                 continue
             break
 
-        # Deterministic extraction from real tool receipts (never rely solely on LLM echoing dicts).
-        verification = (
-            _latest_tool_output(verify_result, "verify_privacy")
-            or _latest_tool_output(exec_result, "verify_privacy")
-            or (verify_result.parsed.get("verification") if verify_result else None)
-            or {}
-        )
+        # Strict Fail-Closed: require trusted ok=True tool receipts from the final Verifier pass.
+        # Never fall back to Executor's earlier check or model-authored JSON dicts.
+        trusted_verification = _latest_tool_output(verify_result, "verify_privacy")
+        trusted_protection = _latest_tool_output(exec_result, "apply_face_protection")
+        has_verification_receipt = isinstance(trusted_verification, dict)
+        output_exists = final_output.is_file()
+        protection_receipt_ok = (not plan.get("face_boxes")) or isinstance(trusted_protection, dict)
+
+        verification = trusted_verification or {}
         v_parsed = verify_result.parsed if verify_result else {}
-        metadata_ok = bool(verification.get("metadata_clean"))
-        redetected_count = int(verification.get("redetected_face_count", 0))
-        faces_ok = (not plan.get("face_boxes")) or (redetected_count == 0)
+        metadata_ok = has_verification_receipt and bool(verification.get("metadata_clean"))
+        redetected_count = int(verification.get("redetected_face_count", 0)) if has_verification_receipt else -1
+        faces_ok = has_verification_receipt and ((not plan.get("face_boxes")) or (redetected_count == 0))
         verifier_passed = (v_parsed.get("passed") is True) and (not v_parsed.get("needs_retry"))
 
         # Fail-closed gate: never publish outputs or stage Memory/Skill candidates if verification failed.
-        if not (metadata_ok and faces_ok and verifier_passed):
-            if not metadata_ok:
+        if not (
+            has_verification_receipt
+            and output_exists
+            and protection_receipt_ok
+            and metadata_ok
+            and faces_ok
+            and verifier_passed
+        ):
+            if not has_verification_receipt:
+                fail_reason = "缺少可信的 Verifier 复核工具回执（verify_privacy 未成功返回）"
+            elif not output_exists or not protection_receipt_ok:
+                fail_reason = "缺少可信的隐私处理输出文件或保护工具回执"
+            elif not metadata_ok:
                 fail_reason = v_parsed.get("reason") or "输出图片元数据未清空"
             elif not faces_ok:
                 fail_reason = v_parsed.get("reason") or f"重试耗尽后仍检测到 {redetected_count} 张残留人脸"
@@ -453,15 +466,11 @@ class CoordinatorAgent:
             )
             raise VerificationFailedError(fail_reason)
 
-        protection = (
-            _latest_tool_output(exec_result, "apply_face_protection")
-            or (exec_result.parsed.get("protection") if exec_result else None)
-            or {
-                "processed_faces": 0,
-                "mode": "none",
-                "protected_area_ratio": 0.0,
-            }
-        )
+        protection = trusted_protection or {
+            "processed_faces": 0,
+            "mode": "none",
+            "protected_area_ratio": 0.0,
+        }
 
         planner_telemetry = plan.get("planner", {}).get("telemetry") or _empty_telemetry()
         by_agent = {

@@ -127,13 +127,21 @@ async def home() -> FileResponse:
 
 @app.get("/api/health")
 async def health() -> Dict:
+    session_mode = os.environ.get("PRIVACYOPS_PLANNER", "rules")
+    if session_mode == "llm":
+        session_model = os.environ.get("PRIVACYOPS_LLM_MODEL") or (
+            "deepseek-flash" if os.getenv("PRIVACYOPS_USE_AGENTOPS") == "1" else ""
+        )
+    else:
+        session_model = ""
     return {
         "status": "ok",
         "service": "PrivacyOps Agent",
         "version": "0.2.1",
         "dataset_downloaded": False,
         "planner": planner_settings(),
-        "session_mode": os.environ.get("PRIVACYOPS_PLANNER", "rules"),
+        "session_mode": session_mode,
+        "session_model": session_model,
         "scope": "local single-process demo; no authentication; bind loopback only",
         "detector": "OpenCV built-in Haar frontal+profile",
         "stats": db.task_stats(),
