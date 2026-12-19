@@ -3,7 +3,7 @@ from __future__ import annotations
 from .agents import EXECUTOR_SPEC, PLANNER_SPEC, VERIFIER_SPEC, AgentSpec
 from .checkpoint import CheckpointStore
 from .context import ContextDecision, ContextManager, TokenEstimator
-from .coordinator import CoordinatorAgent
+from .coordinator import CoordinatorAgent, VerificationFailedError
 from .guard import extract_terms, scan_knowledge
 from .memory import REQUIRED_REVIEW_CHECKS, MemoryService
 from .model_client import BaseModelClient, ModelResponse, OpenAICompatibleClient, RuleBasedModelClient, build_model_client
@@ -23,6 +23,7 @@ __all__ = [
     "ContextManager",
     "TokenEstimator",
     "CoordinatorAgent",
+    "VerificationFailedError",
     "MemoryService",
     "REQUIRED_REVIEW_CHECKS",
     "SkillLearningService",

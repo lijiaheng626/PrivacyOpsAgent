@@ -2,17 +2,17 @@
 
 A policy-gated multi-agent runtime for image privacy workflows built with **FastAPI**, **SQLite (WAL)**, **Pillow**, and **OpenCV**. It separates untrusted LLM tool decisions from deterministic server-side safety boundaries, combining multi-step ReAct orchestration with Copy-on-Write media protection, checkpoint recovery, auditability, and human-reviewed self-evolution.
 
-- **Multi-Agent ReAct Loop**: `CoordinatorAgent` orchestrates `Planner` (inspection, face detection, multi-turn clarification) → **Human Approval Gate** → `Executor` ↔ independent `Verifier` (output re-inspection and bounded strength-escalation retry, `max_retries=1`).
-- **Deterministic Policy Guard (`ExecutionPolicy`)**: Workspace path confinement (`workspaces/<task_id>/`), per-agent tool allowlists, `read-before-write` enforcement, Copy-on-Write protection (`source != destination`, original file untouched, EXIF/GPS unconditionally stripped into an isolated PNG copy), and `15-call / 30s` hard execution bounds (`AGENT_TOOL_BUDGET=15`, `TOOL_TIMEOUT_SECONDS=30`).
-- **Resilience & Auditability**: Step-level `CheckpointStore` persistence and crash recovery, SHA-256 `(tool, args)` idempotent tool-call receipts, 3-stage token budget compaction (`TokenEstimator` + rolling summary), and SHA-256 hash-chained audit events (`prev_hash` → `event_hash`).
-- **Controlled Self-Evolution**: Post-task `MemoryService` reflections and `SkillLearningService` repeated-trajectory distillation (`Jaccard >= 0.8`, `success_count >= 2`) are staged strictly as candidates, scanned for secrets and prompt-injection patterns (`scan_knowledge`), and never enter future prompts without explicit 5-check human approval (`approve` / `promote` / `quarantine`).
-- **41 Automated Tests**: Unit, policy, fault-injection recovery, multi-agent retry, evolution governance, and in-process FastAPI ASGI integration tests — runnable completely offline with zero external API keys or dataset downloads.
+- **Multi-Agent ReAct Loop**: `CoordinatorAgent` orchestrates `Planner` (inspection, face detection, multi-turn clarification) → **Human Approval Gate** → `Executor` ↔ independent `Verifier` (output re-inspection, bounded strength-escalation retry `max_retries=1`, and **fail-closed rejection**: if final verification fails, no output is published and zero Memory/Skill candidates are staged).
+- **Deterministic Policy Guard (`ExecutionPolicy`)**: Virtual task-relative workspace paths (`input/source.png`, `output/private_copy.png`, `output/protected.png`) mapped and confined locally (`workspaces/<task_id>/`), sanitized tool results (zero host filesystem paths or raw EXIF values sent to LLMs), per-agent tool allowlists, `read-before-write` enforcement, Copy-on-Write protection (`source != destination`, original untouched, EXIF/GPS unconditionally stripped), and `15-call / 30s` hard execution bounds (`AGENT_TOOL_BUDGET=15`, `TOOL_TIMEOUT_SECONDS=30`).
+- **Resilience & Auditability**: Step-level `CheckpointStore` persistence and crash recovery, SHA-256 `(tool, args)` idempotent tool-call receipts, 3-stage token budget compaction (`TokenEstimator` + rolling summary), per-agent LLM call/token/latency telemetry (`planner` / `executor` / `verifier`), and SHA-256 hash-chained audit events (`prev_hash` → `event_hash`).
+- **Controlled Self-Evolution**: Post-task `MemoryService` reflections and `SkillLearningService` repeated-trajectory distillation (`Jaccard >= 0.8`, `success_count >= 2`) run **only after verified completion**, are staged strictly as candidates, scanned for secrets and prompt-injection patterns (`scan_knowledge`), and never enter future prompts without explicit 5-check human approval (`approve` / `promote` / `quarantine`).
+- **45 Automated Tests**: Unit, policy, fail-closed verification, zero-path-leakage LLM mock, fault-injection recovery, multi-agent retry, evolution governance, and in-process FastAPI ASGI integration tests — runnable completely offline with zero external API keys or dataset downloads.
 
 ---
 
 ## Quick Verification & Local Run
 
-### 1. Setup & Run All 41 Automated Tests
+### 1. Setup & Run All 45 Automated Tests
 
 ```bash
 python3 -m venv .venv
@@ -23,7 +23,7 @@ python3 -m venv .venv
 Expected output:
 
 ```text
-Ran 41 tests in ~1.8s
+Ran 45 tests in ~4.2s
 OK
 ```
 
@@ -134,14 +134,17 @@ PrivacyOpsAgent/
 │   ├── planner.py          # Baseline deterministic plan builder
 │   ├── benchmark.py        # V1 rule-regression check runner
 │   ├── eval_intents.py     # Curated 15-case intent evaluation CLI (not a held-out benchmark)
-│   ├── live_check.py       # Opt-in synthetic DeepSeek planning smoke test
+│   ├── eval_agents.py      # 60-case synthetic suite: legacy_rules vs single_agent vs multi_agent
+│   ├── live_check.py       # Opt-in synthetic DeepSeek single-shot planning smoke test
+│   ├── live_multi_agent_check.py # Opt-in synthetic DeepSeek multi-agent retry & clarification smoke test
 │   ├── tools.py            # Re-export compatibility shim for tools/
 │   └── static/index.html   # Local web console (chat, ReAct trace, evolution governance)
 ├── tests/
 │   ├── test_privacyops.py         # Core tools, path guard, and hash-chain tampering (6 tests)
 │   ├── test_v2.py                 # Gateway validation, budget gate, recovery, ASGI (25 tests)
 │   ├── test_agent_architecture.py # Policy guard, max_steps, multi-agent retry, sessions (5 tests)
-│   └── test_evolution.py          # Memory guard, skill promotion, checkpoints, compaction (5 tests)
+│   ├── test_evolution.py          # Memory guard, skill promotion, checkpoints, compaction (5 tests)
+│   └── test_p0_p1_upgrades.py     # Fail-closed verifier, zero path leak, telemetry, eval harness (4 tests)
 ├── .env.example
 ├── requirements.txt
 ├── start_local.sh
@@ -169,6 +172,43 @@ PrivacyOpsAgent/
 | | `GET /api/evolution/skills` | List `observing`/`ready`/`promoted` skill candidates and installed skills |
 | | `POST /api/evolution/skills/{id}/promote\|quarantine` | 5-check promotion into active skills or quarantine |
 | | `POST /api/evolution/skills/{name}/toggle` | Enable or disable an installed skill |
+
+---
+
+## Evaluation & Live DeepSeek Telemetry
+
+### 1. 60-Case Synthetic Control-Plane Evaluation (`app/eval_agents.py`)
+
+Run offline with:
+
+```bash
+.venv/bin/python -m app.eval_agents --output benchmarks/agent_eval_60.json
+```
+
+60 cases across 6 categories (`standard_protection`, `metadata_only`, `negation_and_conflict`, `ambiguous_clarification`, `residual_face_retry` [7 recoverable + 3 unrecoverable fail-closed], `adversarial_and_guardrail`):
+
+| Mode | Passed | Success Rate | False Accepts | Retry Recovered | Clarification Resolved | Avg Tool Calls | P50 / P95 Latency |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `legacy_rules` | 31/60 | 51.67% | 17 | 0 | 0 | 5.17 | 0.02 / 0.02 ms |
+| `single_agent` | 50/60 | 83.33% | 10 | 0 | 10 | 4.77 | 51.95 / 68.70 ms |
+| `multi_agent` | **60/60** | **100.00%** | **0** | **7** | **10** | 5.88 | 95.73 / 136.65 ms |
+
+*Note*: The table above uses deterministic offline `RuleBasedModelClient` to compare **control-plane architecture** (clarification loop, negation filtering, bounded retry, fail-closed rejection, zero candidate poisoning). It is **not** a claim of live LLM semantic accuracy or OpenCV detection recall.
+
+### 2. Opt-In Live DeepSeek Multi-Agent Verification (`deepseek-flash`)
+
+Verified end-to-end on synthetic fixtures via `.venv/bin/python -m app.live_multi_agent_check --allow-external-api`:
+
+| Scenario | Agent | Model Calls | Prompt Tokens | Completion Tokens | Total Tokens | LLM Latency |
+|---|---|---:|---:|---:|---:|---:|
+| **Multi-Agent + Retry** (`strength 15 → 29`, `EXIF=0`, `audit_valid=true`) | `planner` | 2 | 1,801 | 189 | 1,990 | 1,167.99 ms |
+| | `executor` | 8 | 13,900 | 570 | 14,470 | 5,276.07 ms |
+| | `verifier` | 4 | 5,344 | 303 | 5,647 | 2,077.31 ms |
+| | **Total** | **14** | **21,045** | **1,062** | **22,107** | **8,521.37 ms** |
+| **Ambiguous Subset** (`needs_clarification`, no output written) | `planner` | 2 | 1,777 | 181 | 1,958 | 1,684.25 ms |
+
+- **Leakage check**: `host_path_leaked_in_steps = false`, `raw_exif_leaked_in_steps = false` across both scenarios.
+- **Architectural takeaway**: Compare the single-shot structured-intent gateway (`app/live_check.py`: **375 tokens / 502.42 ms**) against full multi-agent tool-calling with retry (**22,107 tokens / 8,521.37 ms**). Repeated tool-calling turns re-send system prompts and schemas (`executor` accounted for 65.5% of total tokens). For predictable sub-tasks, keeping the LLM strictly at intent planning/clarification while delegating deterministic execution & verification to server-side code provides a ~59× lower token footprint than running every phase through an LLM loop.
 
 ---
 

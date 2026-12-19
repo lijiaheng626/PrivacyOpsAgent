@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional
@@ -16,6 +17,38 @@ class MaxStepsExceeded(RuntimeError):
     """Raised when an Agent fails to converge within max_steps."""
 
 
+def _extract_json_object(text: str) -> Dict[str, Any]:
+    """Parse a JSON object from model output, tolerating surrounding markdown fences."""
+    raw = (text or "").strip()
+    if not raw:
+        return {}
+    try:
+        candidate = json.loads(raw)
+        if isinstance(candidate, dict):
+            return candidate
+    except (json.JSONDecodeError, TypeError):
+        pass
+
+    fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", raw, re.S | re.I)
+    if fence:
+        try:
+            candidate = json.loads(fence.group(1))
+            if isinstance(candidate, dict):
+                return candidate
+        except (json.JSONDecodeError, TypeError):
+            pass
+
+    start, end = raw.find("{"), raw.rfind("}")
+    if 0 <= start < end:
+        try:
+            candidate = json.loads(raw[start : end + 1])
+            if isinstance(candidate, dict):
+                return candidate
+        except (json.JSONDecodeError, TypeError):
+            pass
+    return {}
+
+
 @dataclass
 class AgentResult:
     agent_name: str
@@ -24,10 +57,16 @@ class AgentResult:
     parsed: Dict[str, Any] = field(default_factory=dict)
     steps_used: int = 0
     tool_results: List[ToolResult] = field(default_factory=list)
+    model_calls: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+    llm_latency_ms: float = 0.0
+    model_source: str = "rules-agent"
 
 
 class AgentRuntime:
-    """ReAct-style Agent loop with context budget control and step-level checkpoints."""
+    """ReAct-style Agent loop with context budget control, telemetry, and step-level checkpoints."""
 
     def __init__(
         self,
@@ -78,6 +117,13 @@ class AgentRuntime:
         collected_results: List[ToolResult] = []
         existing_steps = len(db.list_agent_steps(task_id))
 
+        model_calls = 0
+        prompt_tokens = 0
+        completion_tokens = 0
+        total_tokens = 0
+        llm_latency_ms = 0.0
+        model_source = "rules-agent"
+
         for step_idx in range(1, self.max_steps + 1):
             step_num = existing_steps + step_idx
 
@@ -122,6 +168,17 @@ class AgentRuntime:
                 tool_choice="auto",
             )
             think_ms = round((time.perf_counter() - started) * 1000, 2)
+
+            model_calls += 1
+            llm_latency_ms += float(response.latency_ms or think_ms)
+            model_source = response.source or model_source
+            if isinstance(response.usage, dict):
+                pt = int(response.usage.get("prompt_tokens") or 0)
+                ct = int(response.usage.get("completion_tokens") or 0)
+                tt = int(response.usage.get("total_tokens") or (pt + ct))
+                prompt_tokens += pt
+                completion_tokens += ct
+                total_tokens += tt
 
             if response.tool_calls:
                 assistant_msg: Dict[str, Any] = {
@@ -179,14 +236,7 @@ class AgentRuntime:
                     )
                 continue
 
-            parsed: Dict[str, Any] = {}
-            try:
-                candidate = json.loads(response.content)
-                if isinstance(candidate, dict):
-                    parsed = candidate
-            except (json.JSONDecodeError, TypeError):
-                pass
-
+            parsed = _extract_json_object(response.content)
             status = "needs_clarification" if parsed.get("status") == "needs_clarification" else "completed"
             db.insert_agent_step(
                 task_id=task_id,
@@ -203,6 +253,12 @@ class AgentRuntime:
                 parsed=parsed,
                 steps_used=step_idx,
                 tool_results=collected_results,
+                model_calls=model_calls,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                total_tokens=total_tokens,
+                llm_latency_ms=round(llm_latency_ms, 2),
+                model_source=model_source,
             )
 
         raise MaxStepsExceeded(f"Agent {agent_name} 在 {self.max_steps} 步内未收敛")

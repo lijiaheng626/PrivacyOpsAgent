@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import os
+import uuid
 from pathlib import Path
 from typing import Any, Dict, Optional
-import uuid
 
 from app import db
 from app.config import WORKSPACES_DIR
@@ -14,14 +14,57 @@ from .context import ContextManager
 from .memory import MemoryService
 from .model_client import BaseModelClient, build_model_client
 from .policy import ExecutionPolicy
-from .runtime import AgentRuntime
+from .runtime import AgentResult, AgentRuntime
 from .skill_learning import SkillLearningService
 from .tool_defs import create_default_registry
-from .tool_registry import ToolCall, ToolRegistry
+from .tool_registry import ToolCall, ToolRegistry, resolve_task_path
+
+
+class VerificationFailedError(RuntimeError):
+    """Raised when final Verifier checks fail after exhausting bounded retries."""
+
+
+def _relative_task_path(task_id: str, path_str: str) -> str:
+    task_root = (WORKSPACES_DIR / task_id).resolve()
+    resolved = Path(path_str).resolve()
+    try:
+        return resolved.relative_to(task_root).as_posix()
+    except ValueError:
+        return Path(path_str).name
+
+
+def _empty_telemetry(source: str = "rules-agent") -> Dict[str, Any]:
+    return {
+        "model_calls": 0,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+        "llm_latency_ms": 0.0,
+        "source": source,
+    }
+
+
+def _add_telemetry(bucket: Dict[str, Any], result: AgentResult) -> Dict[str, Any]:
+    bucket["model_calls"] = int(bucket.get("model_calls", 0)) + result.model_calls
+    bucket["prompt_tokens"] = int(bucket.get("prompt_tokens", 0)) + result.prompt_tokens
+    bucket["completion_tokens"] = int(bucket.get("completion_tokens", 0)) + result.completion_tokens
+    bucket["total_tokens"] = int(bucket.get("total_tokens", 0)) + result.total_tokens
+    bucket["llm_latency_ms"] = round(float(bucket.get("llm_latency_ms", 0.0)) + result.llm_latency_ms, 2)
+    bucket["source"] = result.model_source or bucket.get("source", "rules-agent")
+    return bucket
+
+
+def _latest_tool_output(result: Optional[AgentResult], tool_name: str) -> Optional[Dict[str, Any]]:
+    if result is None:
+        return None
+    for item in reversed(result.tool_results):
+        if item.name == tool_name and item.ok and isinstance(item.output, dict):
+            return item.output
+    return None
 
 
 class CoordinatorAgent:
-    """Top-level orchestrator with long-task checkpoints, controlled memory, and skill evolution."""
+    """Top-level orchestrator with fail-closed verification, checkpoints, memory, and skill evolution."""
 
     def __init__(
         self,
@@ -68,10 +111,12 @@ class CoordinatorAgent:
             },
         )
 
+        # Pass only a virtual task-relative path so host filesystem paths never leave the machine.
+        rel_input = _relative_task_path(task_id, task["input_path"])
         task_ctx = {
             "task_id": task_id,
             "goal": task["goal"],
-            "input_path": task["input_path"],
+            "input_path": rel_input,
             "input_sha256": task["input_sha256"][:16],
         }
 
@@ -87,6 +132,7 @@ class CoordinatorAgent:
             skill_catalog=skill_catalog,
             checkpoint_phase="planning",
         )
+        planner_telemetry = _add_telemetry(_empty_telemetry(planner_result.model_source), planner_result)
 
         if planner_result.status == "needs_clarification":
             question = planner_result.parsed.get("question") or planner_result.content
@@ -95,20 +141,19 @@ class CoordinatorAgent:
                 task_id,
                 "clarification_requested",
                 "Planner Agent 请求用户进一步澄清",
-                {"question": question},
+                {"question": question, "telemetry": planner_telemetry},
             )
             self.context.save_turn(session_id, "assistant", question)
-            return {"status": "needs_clarification", "question": question, "task_id": task_id}
+            return {
+                "status": "needs_clarification",
+                "question": question,
+                "task_id": task_id,
+                "telemetry": planner_telemetry,
+            }
 
         parsed = planner_result.parsed
-        inspection = next(
-            (r.output for r in planner_result.tool_results if r.name == "inspect_media" and r.ok and r.output),
-            {},
-        )
-        faces = next(
-            (r.output for r in planner_result.tool_results if r.name == "detect_faces" and r.ok and r.output),
-            {},
-        )
+        inspection = _latest_tool_output(planner_result, "inspect_media") or {}
+        faces = _latest_tool_output(planner_result, "detect_faces") or {}
 
         intent = parsed.get("intent", "face_privacy")
         if intent not in {"face_privacy", "metadata_only"}:
@@ -149,7 +194,7 @@ class CoordinatorAgent:
         ]
 
         plan = {
-            "version": "3.1-evolving-agent",
+            "version": "3.2-verified-agent",
             "intent": intent,
             "summary": parsed.get("summary") or f"对 {len(boxes)} 个检测区域执行 {mode}，清理元数据。",
             "risk_level": risk_level,
@@ -175,6 +220,7 @@ class CoordinatorAgent:
                 "steps": planner_result.steps_used,
                 "memories_recalled": bool(recalled_memories),
                 "skills_injected": bool(skill_catalog),
+                "telemetry": planner_telemetry,
             },
         }
 
@@ -206,7 +252,7 @@ class CoordinatorAgent:
         )
         summary_msg = f"计划已生成：{plan['summary']}（风险等级：{risk_level}，预计工具调用 {len(action_names)} 次）。请确认批准或拒绝执行。"
         self.context.save_turn(session_id, "assistant", summary_msg)
-        return {"status": "waiting_approval", "plan": plan, "task_id": task_id}
+        return {"status": "waiting_approval", "plan": plan, "task_id": task_id, "telemetry": planner_telemetry}
 
     async def execute_approved(
         self,
@@ -249,23 +295,40 @@ class CoordinatorAgent:
         protected_output = output_dir / "protected.png"
         report_path = output_dir / "report.md"
 
+        rel_input = _relative_task_path(task_id, task["input_path"])
+        rel_private_copy = "output/private_copy.png"
+        rel_protected = "output/protected.png"
+        default_rel_final = rel_protected if plan["face_boxes"] else rel_private_copy
+
         start_attempt = int((resume_state or {}).get("attempt", 0))
         current_strength = int((resume_state or {}).get("current_strength") or plan["protection_strength"])
         is_retry = bool((resume_state or {}).get("is_retry", False))
-        exec_result = None
-        verify_result = None
-        final_output = Path((resume_state or {}).get("final_output") or (protected_output if plan["face_boxes"] else private_copy))
+        retries_used = start_attempt if is_retry else 0
+        exec_result: Optional[AgentResult] = None
+        verify_result: Optional[AgentResult] = None
+        exec_telemetry = _empty_telemetry()
+        verify_telemetry = _empty_telemetry()
+
+        raw_resume_final = (resume_state or {}).get("final_output")
+        if raw_resume_final:
+            rel_final = _relative_task_path(task_id, raw_resume_final)
+            final_output = resolve_task_path(task_id, rel_final)
+        else:
+            rel_final = default_rel_final
+            final_output = protected_output if plan["face_boxes"] else private_copy
 
         for attempt in range(start_attempt, self.max_retries + 1):
             extra_cp = {
                 "attempt": attempt,
                 "current_strength": current_strength,
                 "is_retry": is_retry,
-                "final_output": str(final_output),
+                "final_output": rel_final,
             }
             exec_ctx = {
                 "task_id": task_id,
-                "input_path": task["input_path"],
+                "input_path": rel_input,
+                "private_copy_path": rel_private_copy,
+                "protected_output_path": rel_protected,
                 "plan": plan,
                 "override_strength": current_strength,
                 "is_retry": is_retry,
@@ -281,12 +344,16 @@ class CoordinatorAgent:
                 checkpoint_phase="executing",
                 extra_checkpoint_state=extra_cp,
             )
+            _add_telemetry(exec_telemetry, exec_result)
 
-            final_output = Path(exec_result.parsed.get("final_output") or (protected_output if plan["face_boxes"] else private_copy))
+            raw_final = exec_result.parsed.get("final_output") or default_rel_final
+            final_output = resolve_task_path(task_id, raw_final)
+            rel_final = _relative_task_path(task_id, str(final_output))
+
             verify_ctx = {
                 "task_id": task_id,
-                "input_path": task["input_path"],
-                "final_output": str(final_output),
+                "input_path": rel_input,
+                "final_output": rel_final,
                 "plan": plan,
                 "current_strength": current_strength,
             }
@@ -299,12 +366,14 @@ class CoordinatorAgent:
                 session_id=None,
                 use_cache=False,
                 checkpoint_phase="verifying",
-                extra_checkpoint_state={**extra_cp, "final_output": str(final_output)},
+                extra_checkpoint_state={**extra_cp, "final_output": rel_final},
             )
+            _add_telemetry(verify_telemetry, verify_result)
 
             v_parsed = verify_result.parsed
             if v_parsed.get("needs_retry") and attempt < self.max_retries:
                 next_strength = int(v_parsed.get("adjusted_strength") or min(61, current_strength + 14))
+                next_strength = max(current_strength, min(61, next_strength))
                 reason = v_parsed.get("reason", "Verifier 建议提升保护强度重试")
                 db.emit_event(
                     task_id,
@@ -314,6 +383,7 @@ class CoordinatorAgent:
                 )
                 current_strength = next_strength
                 is_retry = True
+                retries_used = attempt + 1
                 self.checkpoints.save(
                     run_id=task_id,
                     session_id=session_id,
@@ -323,29 +393,98 @@ class CoordinatorAgent:
                         "attempt": attempt + 1,
                         "current_strength": current_strength,
                         "is_retry": True,
-                        "final_output": str(final_output),
+                        "final_output": rel_final,
                     },
                 )
                 continue
             break
 
-        verification = (verify_result.parsed.get("verification") if verify_result else None) or (
-            exec_result.parsed.get("verification") if exec_result else {}
+        # Deterministic extraction from real tool receipts (never rely solely on LLM echoing dicts).
+        verification = (
+            _latest_tool_output(verify_result, "verify_privacy")
+            or _latest_tool_output(exec_result, "verify_privacy")
+            or (verify_result.parsed.get("verification") if verify_result else None)
+            or {}
         )
-        if not verification.get("metadata_clean"):
-            raise RuntimeError("Verification failed: output metadata was not removed")
+        v_parsed = verify_result.parsed if verify_result else {}
+        metadata_ok = bool(verification.get("metadata_clean"))
+        redetected_count = int(verification.get("redetected_face_count", 0))
+        faces_ok = (not plan.get("face_boxes")) or (redetected_count == 0)
+        verifier_passed = (v_parsed.get("passed") is True) and (not v_parsed.get("needs_retry"))
 
-        protection = (exec_result.parsed.get("protection") if exec_result else None) or {
-            "processed_faces": 0,
-            "mode": "none",
-            "protected_area_ratio": 0.0,
+        # Fail-closed gate: never publish outputs or stage Memory/Skill candidates if verification failed.
+        if not (metadata_ok and faces_ok and verifier_passed):
+            if not metadata_ok:
+                fail_reason = v_parsed.get("reason") or "输出图片元数据未清空"
+            elif not faces_ok:
+                fail_reason = v_parsed.get("reason") or f"重试耗尽后仍检测到 {redetected_count} 张残留人脸"
+            else:
+                fail_reason = v_parsed.get("reason") or "Verifier 最终复核未通过"
+
+            db.update_task(
+                task_id,
+                status="failed",
+                error=f"VerificationFailedError: {fail_reason}",
+                output_path=None,
+                report_path=None,
+                result_json=None,
+            )
+            self.checkpoints.save(
+                run_id=task_id,
+                session_id=session_id,
+                sequence=len(db.list_agent_steps(task_id)),
+                state={
+                    "phase": "failed",
+                    "attempt": retries_used,
+                    "current_strength": current_strength,
+                    "error": fail_reason,
+                },
+            )
+            db.emit_event(
+                task_id,
+                "verification_failed",
+                f"最终隐私复核未通过：{fail_reason}",
+                {"retries": retries_used, "verification": verification},
+            )
+            self.context.save_turn(
+                session_id,
+                "assistant",
+                f"隐私复核未通过（已重试 {retries_used} 次）：{fail_reason}。已拦截未达标输出，不会生成记忆或技能候选。",
+            )
+            raise VerificationFailedError(fail_reason)
+
+        protection = (
+            _latest_tool_output(exec_result, "apply_face_protection")
+            or (exec_result.parsed.get("protection") if exec_result else None)
+            or {
+                "processed_faces": 0,
+                "mode": "none",
+                "protected_area_ratio": 0.0,
+            }
+        )
+
+        planner_telemetry = plan.get("planner", {}).get("telemetry") or _empty_telemetry()
+        by_agent = {
+            "planner": planner_telemetry,
+            "executor": exec_telemetry,
+            "verifier": verify_telemetry,
         }
-        result = {
+        telemetry = {
+            "by_agent": by_agent,
+            "total_model_calls": sum(int(b.get("model_calls", 0)) for b in by_agent.values()),
+            "total_prompt_tokens": sum(int(b.get("prompt_tokens", 0)) for b in by_agent.values()),
+            "total_completion_tokens": sum(int(b.get("completion_tokens", 0)) for b in by_agent.values()),
+            "total_tokens": sum(int(b.get("total_tokens", 0)) for b in by_agent.values()),
+            "total_llm_latency_ms": round(sum(float(b.get("llm_latency_ms", 0.0)) for b in by_agent.values()), 2),
+        }
+
+        result: Dict[str, Any] = {
             "output_name": final_output.name,
             "metadata_removed": True,
             "protection": protection,
             "verification": verification,
-            "retries": 1 if is_retry else 0,
+            "retries": retries_used,
+            "telemetry": telemetry,
             "evidence": {
                 "input_sha256": task["input_sha256"],
                 "planner": plan.get("planner"),
@@ -380,10 +519,10 @@ class CoordinatorAgent:
             run_id=task_id,
             session_id=session_id,
             sequence=len(db.list_agent_steps(task_id)),
-            state={"phase": "completed", "attempt": 0, "current_strength": current_strength},
+            state={"phase": "completed", "attempt": retries_used, "current_strength": current_strength},
         )
 
-        # Controlled post-task evolution: stage candidate memory + skill candidate (require review before active use)
+        # Controlled post-task evolution: stage candidate memory + skill candidate ONLY after verified success.
         fresh_task = db.get_task(task_id) or task
         mem_candidate = self.memory.propose_from_task(task_id, fresh_task, result)
         skill_candidate = self.skill_learning.learn_from_task(task_id)
@@ -405,6 +544,7 @@ class CoordinatorAgent:
                 "output": final_output.name,
                 "proxy_metric": verification.get("face_detectability_reduction"),
                 "retries": result["retries"],
+                "telemetry": telemetry,
                 "evolution": evolution_info,
             },
         )

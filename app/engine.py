@@ -318,13 +318,15 @@ async def run_session_plan(task_id: str, session_id: str) -> Dict[str, Any]:
 
 
 async def run_session_execute(task_id: str, session_id: str) -> Dict[str, Any]:
-    from agent import CoordinatorAgent
+    from agent import CoordinatorAgent, VerificationFailedError
 
     if not await _claim(task_id):
         return {"status": "busy", "task_id": task_id}
     try:
         coordinator = CoordinatorAgent()
         return await coordinator.execute_approved(task_id=task_id, session_id=session_id)
+    except VerificationFailedError as exc:
+        return {"status": "failed", "error": str(exc), "task_id": task_id}
     except Exception as exc:
         db.update_task(task_id, status="failed", error=f"{type(exc).__name__}: {exc}")
         db.emit_event(task_id, "task_failed", "Agent 执行失败", {"error": str(exc)})

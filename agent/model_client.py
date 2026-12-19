@@ -52,6 +52,11 @@ class OpenAICompatibleClient(BaseModelClient):
     ) -> None:
         self.model = model or os.environ.get("PRIVACYOPS_LLM_MODEL", "")
         self.api_key = api_key or os.environ.get("PRIVACYOPS_LLM_API_KEY", "")
+        if not self.api_key and os.getenv("PRIVACYOPS_USE_AGENTOPS") == "1":
+            from app.model_gateway import AGENTOPS_TASK_MODEL, agentops_key
+
+            self.api_key = agentops_key()
+            self.model = self.model or AGENTOPS_TASK_MODEL
         self.base_url = base_url or os.environ.get("PRIVACYOPS_LLM_BASE_URL", DEFAULT_BASE_URL)
 
     def _post_sync(self, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -89,8 +94,11 @@ class OpenAICompatibleClient(BaseModelClient):
             "model": self.model,
             "messages": messages,
             "max_tokens": MAX_OUTPUT_TOKENS,
+            "temperature": 0.0,
             "stream": False,
         }
+        if "api.deepseek.com" in self.base_url:
+            payload["thinking"] = {"type": "disabled"}
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = tool_choice
@@ -131,14 +139,20 @@ class RuleBasedModelClient(BaseModelClient):
     @staticmethod
     def _extract_task_context(messages: List[Dict[str, Any]]) -> Dict[str, Any]:
         for msg in messages:
-            if msg.get("role") == "system" and "[TASK_CONTEXT]" in str(msg.get("content", "")):
-                text = str(msg["content"])
-                match = re.search(r"\{.*\}", text, re.S)
-                if match:
+            content = str(msg.get("content", ""))
+            if msg.get("role") == "system" and content.lstrip().startswith("[TASK_CONTEXT]"):
+                _, _, payload = content.partition("[TASK_CONTEXT]")
+                payload = payload.strip()
+                if payload:
                     try:
-                        return json.loads(match.group(0))
+                        return json.loads(payload)
                     except json.JSONDecodeError:
-                        pass
+                        match = re.search(r"\{.*\}", payload, re.S)
+                        if match:
+                            try:
+                                return json.loads(match.group(0))
+                            except json.JSONDecodeError:
+                                pass
         return {}
 
     @staticmethod
@@ -232,21 +246,30 @@ class RuleBasedModelClient(BaseModelClient):
         sys_text = " ".join(str(m.get("content", "")) for m in messages if m.get("role") == "system")
         learned_mode, learned_strength = self._extract_learned_preferences(sys_text)
 
-        if "马赛克" in full_goal or "pixel" in full_goal or "像素" in full_goal:
-            mode = "pixelate"
-        elif "黑框" in full_goal or "遮挡" in full_goal or "solid" in full_goal:
-            mode = "solid"
-        elif "模糊" in full_goal or "blur" in full_goal:
-            mode = "blur"
-        else:
-            mode = learned_mode or "blur"
+        neg_zh = r"(?:不要|不用|别用|别打|禁止|拒绝|切勿|非)\s*(?:高斯模糊|马赛克|像素化|像素|黑框遮挡|黑框|遮挡|模糊)"
+        neg_en = r"\b(?:not?|without|never|avoid)\s+(?:pixelate|pixel|mosaic|solid|blur)\b"
+        cleaned_latest = re.sub(neg_en, " ", re.sub(neg_zh, " ", latest))
+        cleaned_for_mode = re.sub(neg_en, " ", re.sub(neg_zh, " ", full_goal))
 
-        if any(w in full_goal for w in ("轻度", "轻微", "画质优先", "自然")):
-            strength = 15
-        elif any(w in full_goal for w in ("强", "公开", "高风险", "彻底")):
-            strength = 41
-        else:
-            strength = learned_strength or 27
+        def _match_mode(text: str) -> Optional[str]:
+            if "马赛克" in text or "pixel" in text or "像素" in text:
+                return "pixelate"
+            if "黑框" in text or "遮挡" in text or "solid" in text:
+                return "solid"
+            if "模糊" in text or "blur" in text:
+                return "blur"
+            return None
+
+        mode = _match_mode(cleaned_latest) or _match_mode(cleaned_for_mode) or learned_mode or "blur"
+
+        def _match_strength(text: str) -> Optional[int]:
+            if any(w in text for w in ("轻度", "轻微", "画质优先", "自然", "gentle", "light")):
+                return 15
+            if any(w in text for w in ("强", "公开", "高风险", "彻底", "strong", "high risk")):
+                return 41
+            return None
+
+        strength = _match_strength(latest) or _match_strength(full_goal) or learned_strength or 27
 
         keep_metadata = any(w in full_goal for w in ("保留定位", "保留gps", "保留 gps", "保留exif", "保留 exif"))
         boxes = faces.get("boxes", []) if not metadata_only else []
@@ -299,8 +322,8 @@ class RuleBasedModelClient(BaseModelClient):
     ) -> ModelResponse:
         input_path = ctx.get("input_path", "")
         output_dir = str(Path(input_path).parent.parent / "output") if input_path else ""
-        private_copy = str(Path(output_dir) / "private_copy.png")
-        protected_output = str(Path(output_dir) / "protected.png")
+        private_copy = ctx.get("private_copy_path") or str(Path(output_dir) / "private_copy.png")
+        protected_output = ctx.get("protected_output_path") or str(Path(output_dir) / "protected.png")
         plan = ctx.get("plan", {})
         boxes = plan.get("face_boxes", [])
         mode = plan.get("protection_mode", "blur")
@@ -436,6 +459,21 @@ class RuleBasedModelClient(BaseModelClient):
                         "needs_retry": True,
                         "adjusted_strength": next_strength,
                         "reason": f"重检测仍有 {redetected} 张人脸可见，建议将保护强度提升至 {next_strength} 重试",
+                        "verification": verify_out,
+                    },
+                    ensure_ascii=False,
+                ),
+                finish_reason="stop",
+                source="rules-agent",
+            )
+
+        if plan.get("face_boxes") and redetected > 0:
+            return ModelResponse(
+                content=json.dumps(
+                    {
+                        "passed": False,
+                        "needs_retry": False,
+                        "reason": f"保护强度已达 {current_strength}，重检测仍有 {redetected} 张人脸可见，复核未通过",
                         "verification": verify_out,
                     },
                     ensure_ascii=False,
