@@ -1,230 +1,272 @@
 # PrivacyOps Agent
 
-A policy-gated multi-agent runtime for image privacy workflows built with **FastAPI**, **SQLite (WAL)**, **Pillow**, and **OpenCV**. It separates untrusted LLM tool decisions from deterministic server-side safety boundaries, combining multi-step ReAct orchestration with Copy-on-Write media protection, checkpoint recovery, auditability, and human-reviewed self-evolution.
+[中文详解](README.zh-CN.md) · [Quick start](#quick-start) · [API walkthrough](#api-walkthrough) · [Architecture](#architecture) · [Evaluation](#evaluation) · [Model settings](#model-settings) · [Troubleshooting](#troubleshooting)
 
-- **Multi-Agent ReAct Loop**: `CoordinatorAgent` orchestrates `Planner` (inspection, face detection, multi-turn clarification) → **Human Approval Gate** → `Executor` ↔ independent `Verifier` (output re-inspection, bounded strength-escalation retry `max_retries=1`, **cryptographic artifact-receipt binding**, and **strict fail-closed rejection**: the backend deterministically picks the deliverable from the approved plan and binds `input` → `strip_metadata` → `apply_face_protection` → `verify_privacy` → on-disk delivery by canonical path and SHA-256 digest; model-selected wrong paths, forged/skipped verification, or post-processing file tampering fail closed with zero Memory/Skill candidates staged).
-- **Deterministic Policy Guard (`ExecutionPolicy`)**: Virtual task-relative workspace paths (`input/source.png`, `output/private_copy.png`, `output/protected.png`) mapped and confined locally (`workspaces/<task_id>/`), sanitized tool results (zero host filesystem paths or raw EXIF values sent to LLMs), per-agent tool allowlists, `read-before-write` enforcement, Copy-on-Write protection (`source != destination`, original untouched, EXIF/GPS unconditionally stripped), and `15-call / 30s` hard execution bounds (`AGENT_TOOL_BUDGET=15`, `TOOL_TIMEOUT_SECONDS=30`).
-- **Resilience & Auditability**: Step-level `CheckpointStore` persistence and crash recovery, SHA-256 `(tool, args)` idempotent tool-call receipts, 3-stage token budget compaction (`TokenEstimator` + rolling summary), per-agent LLM call/token/latency telemetry (`planner` / `executor` / `verifier`), and SHA-256 hash-chained audit events (`prev_hash` → `event_hash`).
-- **Controlled Self-Evolution**: Post-task `MemoryService` reflections and `SkillLearningService` repeated-trajectory distillation (`Jaccard >= 0.8`, `success_count >= 2`) run **only after verified completion**, are staged strictly as candidates, scanned for secrets and prompt-injection patterns (`scan_knowledge`), and never enter future prompts without explicit 5-check human approval (`approve` / `promote` / `quarantine`).
-- **47 Automated Tests**: Unit, policy, fail-closed verification (including forged/skipped tool receipts and artifact path/SHA-256 mismatch blocking), zero-path-leakage LLM mock, fault-injection recovery, multi-agent retry, evolution governance, and in-process FastAPI ASGI integration tests — runnable completely offline with zero external API keys or dataset downloads.
+**A local FastAPI service for reviewing and executing photo privacy requests.** Ask it to remove EXIF information, blur faces, or pixelate a group photo. Review the proposed scope, approve the operation, then inspect the output and the tool receipts behind it. The default workflow runs without an API key or a downloaded dataset.
 
----
+> **“Blur the bystanders, but leave me in the photo.”** The detector can locate faces. It cannot tell which one is you. In the conversational workflow the planner asks you to choose a supported scope before proposing any edits. The backend, not the model, selects the file that can be released.
 
-## Quick Verification & Local Run
+| Goal | Where to start |
+| --- | --- |
+| See a complete run without a personal photo | Start the server and run the [synthetic example](#api-walkthrough). |
+| Check what happens when the wrong image is selected | Read the [delivery checks](#delivery-checks) and run the regression test. |
+| Understand what the 60 cases actually measure | See [evaluation](#evaluation), including the three cases where refusal is the correct result. |
 
-### 1. Setup & Run All 47 Automated Tests
+The console is in Chinese. The examples below use the exact phrases recognized by the offline planner. **Use one local process on loopback only.** There is no authentication or automatic cleanup of uploaded photos. Review the image yourself before sharing it.
+
+## Quick start
+
+Run from the repository root with Python 3, Bash and a virtual environment. The examples were checked on macOS with Python 3.9.6. For a new environment, use Python 3.11 and the [declared dependencies](requirements.txt). Initial package installation needs a package source; the rules workflow itself uses no model service.
 
 ```bash
+git clone https://github.com/lijiaheng626/PrivacyOpsAgent.git
+cd PrivacyOpsAgent
 python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt
+.venv/bin/python -m pip install -r requirements.txt
+PRIVACYOPS_USE_AGENTOPS=0 PRIVACYOPS_PLANNER=rules bash start_local.sh
+curl -fsS http://127.0.0.1:8877/api/health
+```
+
+An existing checkout needs only the setup steps it is missing. Cloning a private repository requires access. Check that `status` is `ok`, `planner.mode` is `rules` and `session_mode` is `rules`. These are configuration indicators, not a successful provider call. Open the [console](http://127.0.0.1:8877/) or [interactive API reference](http://127.0.0.1:8877/docs). Run `bash stop_local.sh` when finished.
+
+### Which entry point?
+
+| | Conversational workbench | Single task (V2) |
+| --- | --- | --- |
+| Console | **多轮对话式 Agent 工作台** | **创建隐私处理任务** |
+| Submit | `POST /api/sessions` then `POST /api/sessions/{sid}/messages` with `message` and an initial `file` | `POST /api/tasks` with `goal` and `file`; returns `202` |
+| Ambiguous request | Reply in the same session **without** a new file | Clarify the goal and submit a new task |
+| Decide | `POST /api/sessions/{sid}/approval`; the request waits for execution on approval | `POST /api/tasks/{tid}/decision`; execution runs in the background |
+| Default tool budget | 15 per task, including planning | 8 per task |
+| Execution | Planner, Executor, Verifier and the delivery checks below | Structured intent followed by a fixed tool sequence; no separate Verifier agent |
+
+**Try it in the console.** In the conversational workbench, use a test photo you have permission to process. Send `只保护路人，保留我` (protect bystanders only). When asked, reply `保护全部人脸，用马赛克` (pixelate all detected faces). Check the scope and number of regions before choosing **批准并调度执行**. If the plan has no face boxes, the output is only a metadata-cleaned copy. Reject the plan if the detected scope is wrong.
+
+## API walkthrough
+
+The following block runs against the local server in a second Bash or zsh terminal from the project root. It uses [the evaluation fixture](app/eval_agents.py): a 96 × 96 PNG with one synthetic EXIF tag and **no faces**. It checks offline mode, exercises clarification, explicitly approves **metadata removal only**, and reads the delivered image back. It creates a local session and task; no original photo is required.
+
+```bash
+(
+set -euo pipefail
+py=.venv/bin/python
+base="http://127.0.0.1:${PRIVACYOPS_PORT:-8877}/api"
+call() { curl -q --noproxy '*' -fsS "$@"; }
+
+call "$base/health" | "$py" -c '
+import json, sys
+if json.load(sys.stdin)["session_mode"] != "rules":
+    sys.exit("Stop the server and restart it in rules mode first.")'
+
+sid=$(call -X POST "$base/sessions" | "$py" -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+session="$base/sessions/$sid"
+
+"$py" -c 'import sys; from app.eval_agents import _synthetic_png_bytes; sys.stdout.buffer.write(_synthetic_png_bytes()[0])' |
+  call -F 'file=@-;filename=sample.png;type=image/png' --form-string 'message=只保护路人，保留我' "$session/messages" |
+  "$py" -c 'import json,sys; print(json.load(sys.stdin)["outcome"]["status"])'
+
+call --form-string 'message=仅清理元数据' "$session/messages" | "$py" -c '
+import json, sys
+r = json.load(sys.stdin)["outcome"]
+print(r["status"], r["plan"]["intent"])
+if (r["status"], r["plan"]["intent"]) != ("waiting_approval", "metadata_only"):
+    sys.exit("Unexpected plan")'
+
+call -H 'Content-Type: application/json' -d '{"decision":"approve"}' "$session/approval" |
+  "$py" -c 'import json,sys; print(json.load(sys.stdin)["task"]["status"])'
+
+task=$(call "$session" | "$py" -c 'import json,sys; print(json.load(sys.stdin)["task"]["id"])')
+echo "Task: $task"
+call "$base/tasks/$task/output" | "$py" -c '
+import io, sys
+from PIL import Image
+with Image.open(io.BytesIO(sys.stdin.buffer.read())) as image:
+    print(image.format, image.size, "EXIF:", len(image.getexif()))'
+call "$base/tasks/$task/audit/verify" | "$py" -c 'import json,sys; print("Audit:", json.load(sys.stdin)["valid"])'
+)
+```
+
+Expected output (the ID changes):
+
+```text
+needs_clarification
+waiting_approval metadata_only
+completed
+Task: <task-id>
+PNG (96, 96) EXIF: 0
+Audit: True
+```
+
+The session ID identifies the conversation. The task ID identifies one upload and its artifacts. Uploading a new file starts a new task in that session. If an HTTP request succeeded but processing did not, inspect `task.status` and `task.error`. A successful HTTP response alone does not prove that an image was released.
+
+## Architecture
+
+The three roles are separate tool permissions and conversation contexts, not three different models voting. The [coordinator](agent/coordinator.py) controls the sequence. Within each role, the [runtime](agent/runtime.py) sends the available tool schemas, executes requested calls, and returns observations until the role produces a result or hits its step limit. A deterministic client fills the same decision slot in offline mode.
+
+```mermaid
+flowchart TD
+    U["Upload + request"] --> P["Planner: inspect and detect"]
+    P -->|Scope unclear| Q["Ask the user"]
+    Q -->|Reply| P
+    P -->|Plan admitted| A{"User approves?"}
+    A -->|No| R["Rejected"]
+    A -->|Yes| E["Executor: clean copy and optional mask"]
+    E --> V["Verifier: check the expected file"]
+    V -->|Retry requested, budget left| E
+    V -->|Final result| G{"Backend checks receipts and file bytes"}
+    G -->|Pass| C["Publish output and stage candidates"]
+    G -->|Fail| F["No download or learning candidate"]
+```
+
+| Role | Tools available | Decision that stays in the backend |
+| --- | --- | --- |
+| Planner | `inspect_media`, `detect_faces` | Derive boxes from detector results, enforce metadata removal, check the plan against remaining budget and obtain approval. |
+| Executor | `strip_metadata` / `prepare_private_copy`, `apply_face_protection`, `verify_privacy` | Resolve paths, validate calls and record results. An Executor check alone cannot release a file. |
+| Verifier | `verify_privacy`, `inspect_media` | Run a fresh check without the receipt cache. The coordinator limits retries and makes the release decision. |
+
+The [policy](agent/policy.py) and [registry](agent/tool_registry.py) validate role permissions, workspace paths, read-before-write requirements and parameters. The defaults are 12 model steps per role invocation, 15 tool calls per conversational task, and a 30-second wait per tool. The plan estimate is not a reservation for retries. Timing out a worker thread does not forcibly stop an in-progress OpenCV or Pillow operation.
+
+[Detection](tools/detect.py) uses OpenCV's bundled Haar cascades for frontal and profile views, including a flipped view. Overlapping boxes are deduplicated at IoU 0.35. [Protection](tools/protect.py) expands the regions and applies an elliptical mask with `blur`, `pixelate` or `solid`. Strength is bounded to 5–61. Under the rules client, residual detection below strength 55 requests a stronger pass (e.g. 15 → 29); the coordinator permits at most one retry.
+
+### Delivery checks
+
+Suppose a mask was written correctly, but the Executor reports `private_copy.png` as the final image. Both files exist. Checking only for a successful tool call would accept the wrong file.
+
+```text
+workspaces/<task_id>/
+├── input/source.<ext>       original upload, not overwritten
+└── output/
+    ├── private_copy.png     EXIF-clean RGB copy; may still show faces
+    ├── protected.png        masked copy, when the plan has face boxes
+    └── report.md            local processing report
+```
+
+1. **Choose the expected file.** If the approved plan contains face boxes, only `protected.png` qualifies. With no boxes, `private_copy.png` is expected. A conflicting model declaration fails the final check.
+2. **Follow the receipts.** Each receipt is a tool's recorded return value. Compare the upload hash and path to the copy step. For a masked task, check that the masking tool used that copy, reported the expected count, mode and current strength, and wrote the expected path.
+3. **Require fresh verification.** The last Verifier pass must have a successful `verify_privacy` receipt for that input and output. Require clean EXIF, no redetected faces when boxes were requested, and an explicit pass without a retry request. Model-authored JSON is insufficient.
+4. **Recompute the file hashes before completion.** On a mismatch, mark the task failed and withhold output and report links. Do not stage a Memory or Skill from the run. Failure does not erase intermediate files. On success the output digest appears in `result.evidence.output_sha256`.
+
+The [regression test](tests/test_p0_p1_upgrades.py) simulates a wrong output declaration, verification of the wrong copy, and a file change between verification and completion:
+
+```bash
+.venv/bin/python -m unittest discover -s tests -p 'test_p0_p1_upgrades.py' -k artifact_path -v
+```
+
+These checks establish **which bytes passed the completion check**. The [download handler](app/main.py) later serves the stored path without hashing it again. The [verification tool](tools/verify.py) reuses the detector family: a face missed in both passes will not be discovered by a hash check. Neither a clean EXIF result nor a low redetection count proves anonymity.
+
+### Recovery and trace
+
+[SQLite in WAL mode](app/db.py) stores tasks, approvals, tool calls, events, conversation messages, step records and checkpoints in `data/privacyops.db`. Images and reports stay in the task workspace. Use `GET /api/tasks/{tid}` for `calls`, `steps`, `checkpoint` and the most recent events.
+
+- **Interrupted execution.** Startup inspects up to 200 recent tasks. The [engine](app/engine.py) can restart planning or resume approved work. The coordinator re-enters the saved phase and can reuse successful receipts keyed by task, tool and normalized arguments. A crash between a file write and recording the receipt can still repeat work. It does not restore a running Python stack.
+- **Long conversations.** The [context manager](agent/context.py) combines role instructions, task state and a window of up to 20 messages. It trims long tool text first, summarizes older messages, then cuts older context if necessary. The default 24,000 input-token target is an estimate, not a billing figure.
+- **Audit.** Each event includes the preceding event hash. `GET /api/tasks/{tid}/audit/verify` checks chain consistency. This is a separate check from image digest verification. A locally stored chain cannot prove that the tail was never removed or the whole chain rewritten.
+
+Reproduce a simulated interruption after masking and inspect the test's `tool_cache_hit` assertions in [test_evolution.py](tests/test_evolution.py):
+
+```bash
+.venv/bin/python -m unittest discover -s tests -p 'test_evolution.py' -k checkpoint -v
+```
+
+### How preferences become reusable
+
+A completed session can propose a [Memory](agent/memory.py) for a preference such as pixelation. A [Skill](agent/skill_learning.py) describes a repeated workflow. Tool sets are grouped by Jaccard similarity (intersection divided by union, threshold 0.8). Two successful examples make a candidate `ready` for review, not active. Set similarity ignores order and arguments.
+
+Review relevance, source, applicability, sensitive information and prompt injection before approval or promotion. [Rule-based scanning](agent/guard.py) helps flag candidates. The local UI submits all five checks together under a local reviewer name; this is not authenticated review. A promoted skill can be disabled or quarantined. These records supply context for future planning, not model weight updates.
+
+## Evaluation
+
+Run offline in a clean shell from the repository root. The second command writes a local report and replaces any prior report at that path.
+
+```bash
 .venv/bin/python -m unittest discover -s tests -v
-```
-
-Expected output:
-
-```text
-Ran 47 tests in ~4.6s
-OK
-```
-
-You can also run a quick bytecode compilation check:
-
-```bash
-.venv/bin/python -m compileall -q app agent tools
-```
-
-### 2. Start / Stop the Local Web Console
-
-```bash
-bash start_local.sh                # Offline rules mode (no API key, no outbound calls)
-bash start_local.sh --agentops     # Tasks (/api/tasks) use DeepSeek; Multi-Agent chat stays local rules
-bash start_local.sh --agentops-all # Both Tasks and Multi-Agent chat use live DeepSeek (virtual-path sanitized)
-bash stop_local.sh
-```
-
-Web UI: `http://127.0.0.1:8877` | OpenAPI: `http://127.0.0.1:8877/docs`. The server binds strictly to loopback (`127.0.0.1`). You can override the port with `PRIVACYOPS_PORT`.
-
-### 3. Custom Live LLM Mode
-
-To connect your own OpenAI/DeepSeek-compatible endpoint instead of the sibling `AgentOpsLab/.env` bridge, export environment variables before running `bash start_local.sh`:
-
-```bash
-export PRIVACYOPS_PLANNER=llm
-export PRIVACYOPS_LLM_MODEL="<your-available-model>"
-export PRIVACYOPS_LLM_API_KEY="<your-api-key>"
-# Optional override (defaults to https://api.deepseek.com/chat/completions):
-# export PRIVACYOPS_LLM_BASE_URL="https://api.deepseek.com/chat/completions"
-bash start_local.sh
-```
-
-`.env.example` is provided for documentation only; the runtime does not auto-load `.env`.
-
-**Data minimization & gateway hardening (`app/model_gateway.py`, `agent/model_client.py`)**:
-- The legacy structured-intent gateway sends only the user goal text, detected face count, and boolean `has_exif` / `has_gps` flags. Raw images, bounding-box coordinates, local file paths, filenames, and EXIF values never leave the host.
-- HTTP requests forbid redirects, enforce a bounded response read limit (`64 KiB`), apply request timeouts, and fail closed without silently falling back to keyword rules on provider errors or invalid JSON.
-
----
-
-## Architecture & Execution Flow
-
-```text
-User (Web UI / REST API)
-        │
-        ▼
-FastAPI Backend (app/main.py) + Session / Task Engine (app/engine.py)
-        │
-        ▼
-CoordinatorAgent (agent/coordinator.py)
-  ├─ 1. Recall approved Memory & Skill catalog (L1/L2/L3 ContextManager)
-  ├─ 2. Planner Agent (ReAct loop: inspect_media → detect_faces)
-  │       ├─ Ambiguous subset request (e.g., "blur passersby only") ──▶ needs_clarification (multi-turn reply)
-  │       └─ Clear intent ──▶ Policy compilation + budget admission (admit_plan)
-  ├─ 3. Human Approval Gate (waiting_approval)
-  ├─ 4. Executor Agent (strip_metadata → apply_face_protection → verify_privacy)
-  ├─ 5. Verifier Agent (independent re-inspection)
-  │       └─ Metadata unclean or face still re-detected (strength < 55) ──▶ bounded retry (max_retries=1)
-  └─ 6. Post-task: write_report + MemoryService candidate + SkillLearningService candidate
-        │
-        ▼
-ToolRegistry + ExecutionPolicy (agent/tool_registry.py, agent/policy.py)
-  ├─ Per-agent tool allowlists & parameter range validation
-  ├─ Workspace confinement (assert_workspace_path) & Copy-on-Write (source != destination)
-  ├─ read-before-write tracking & 15-call / 30s execution bounds
-  └─ SHA-256 (tool, args) idempotent receipt cache
-        │
-        ▼
-Persistence: SQLite WAL (app/db.py) + Isolated Workspaces (workspaces/<task_id>/)
-  ├─ tasks, approvals, tool_calls, events (SHA-256 hash chain), media_cache
-  ├─ sessions, messages, agent_steps, checkpoints, kv (rolling summaries)
-  └─ memories, skill_candidates, skills
-```
-
----
-
-## Repository Structure
-
-```text
-PrivacyOpsAgent/
-├── agent/
-│   ├── agents.py           # Planner, Executor, and Verifier role specs & tool allowlists
-│   ├── checkpoint.py       # Step-level CheckpointStore for crash recovery & clone
-│   ├── context.py          # L1/L2/L3 ContextManager, TokenEstimator, 3-stage compaction
-│   ├── coordinator.py      # Top-level multi-agent orchestrator & post-task evolution hooks
-│   ├── guard.py            # Secret & prompt-injection scanner + bilingual term extractor
-│   ├── memory.py           # Controlled MemoryService (candidate -> 5-check approve -> active)
-│   ├── model_client.py     # OpenAICompatibleClient & offline RuleBasedModelClient
-│   ├── policy.py           # ExecutionPolicy (allowlist, read-before-write, CoW, bounds)
-│   ├── runtime.py          # ReAct AgentRuntime loop with max_steps guard & checkpoints
-│   ├── skill_learning.py   # Repeated-trace clustering & Skill promotion lifecycle
-│   ├── tool_defs.py        # Built-in JSON Schema definitions registered into ToolRegistry
-│   └── tool_registry.py    # Schema export, policy check, timeout, caching, audit logging
-├── tools/
-│   ├── common.py           # assert_workspace_path confinement check
-│   ├── inspect.py          # Format, pixel-limit, and EXIF/GPS inspection
-│   ├── detect.py           # OpenCV Haar frontal+profile face detection + IoU dedup
-│   ├── metadata.py         # Copy-on-Write isolated PNG copy stripping EXIF/GPS
-│   ├── protect.py          # Elliptical-mask blur / pixelate / solid protection
-│   ├── verify.py           # Metadata cleanliness check & re-detection proxy metric
-│   └── report.py           # Markdown audit report writer
-├── app/
-│   ├── main.py             # FastAPI routes (tasks, sessions, resume, evolution governance)
-│   ├── engine.py           # Async task lock, lifecycle orchestration, startup recovery
-│   ├── db.py               # SQLite WAL schema, hash-chained audit events, persistence helpers
-│   ├── config.py           # Paths, upload limits (12 MB / 40 MP), budget & timeout constants
-│   ├── schemas.py          # Pydantic v2 request/response models
-│   ├── planning_v2.py      # Deterministic intent-policy compiler & admit_plan gate
-│   ├── model_gateway.py    # Strict JSON-mode DeepSeek adapter (V2 compatibility path)
-│   ├── planner.py          # Baseline deterministic plan builder
-│   ├── benchmark.py        # V1 rule-regression check runner
-│   ├── eval_intents.py     # Curated 15-case intent evaluation CLI (not a held-out benchmark)
-│   ├── eval_agents.py      # 60-case synthetic suite: legacy_rules vs single_agent vs multi_agent
-│   ├── live_check.py       # Opt-in synthetic DeepSeek single-shot planning smoke test
-│   ├── live_multi_agent_check.py # Opt-in synthetic DeepSeek multi-agent retry & clarification smoke test
-│   ├── tools.py            # Re-export compatibility shim for tools/
-│   └── static/index.html   # Local web console (chat, ReAct trace, evolution governance)
-├── tests/
-│   ├── test_privacyops.py         # Core tools, path guard, and hash-chain tampering (6 tests)
-│   ├── test_v2.py                 # Gateway validation, budget gate, recovery, ASGI (25 tests)
-│   ├── test_agent_architecture.py # Policy guard, max_steps, multi-agent retry, sessions (5 tests)
-│   ├── test_evolution.py          # Memory guard, skill promotion, checkpoints, compaction (5 tests)
-│   └── test_p0_p1_upgrades.py     # Fail-closed verifier, receipt/SHA-256 artifact binding, telemetry, eval (6 tests)
-├── .env.example
-├── requirements.txt
-├── start_local.sh
-└── stop_local.sh
-```
-
----
-
-## Key HTTP Endpoints
-
-| Category | Method & Path | Description |
-|---|---|---|
-| **Health & Static** | `GET /` · `GET /api/health` | Local web console and runtime status / planner mode |
-| **Conversational Agent** | `POST /api/sessions` · `GET /api/sessions/{id}` | Create or inspect a multi-turn session, messages, and step trace |
-| | `POST /api/sessions/{id}/messages` | Upload image / send clarification reply to run `PlannerAgent` |
-| | `POST /api/sessions/{id}/approval` | Approve or reject plan and trigger `Executor` ↔ `Verifier` |
-| **Task Lifecycle & Audit** | `POST /api/tasks` · `GET /api/tasks/{id}` | Create task (V2 path) or inspect plan, tool receipts, events, checkpoint |
-| | `POST /api/tasks/{id}/decision` · `POST /api/tasks/{id}/cancel` | Approve, reject, or cancel a task |
-| | `POST /api/tasks/{id}/resume` | Resume an interrupted/failed task from its latest `CheckpointStore` snapshot |
-| | `GET /api/tasks/{id}/original\|output\|report` | Download isolated input, processed PNG output, or Markdown report |
-| | `GET /api/tasks/{id}/audit/verify` | Verify SHA-256 hash chain integrity across task audit events |
-| | `GET /api/tasks/{id}/stream` | Server-Sent Events (SSE) stream of task audit events |
-| **Evolution Governance** | `GET /api/evolution/memories` · `POST /api/evolution/memories` | List grouped memories or stage a new memory candidate |
-| | `POST /api/evolution/memories/{id}/approve\|quarantine` | 5-check review activation (blocks flagged risks) or quarantine |
-| | `GET /api/evolution/skills` | List `observing`/`ready`/`promoted` skill candidates and installed skills |
-| | `POST /api/evolution/skills/{id}/promote\|quarantine` | 5-check promotion into active skills or quarantine |
-| | `POST /api/evolution/skills/{name}/toggle` | Enable or disable an installed skill |
-
----
-
-## Evaluation & Live DeepSeek Telemetry
-
-### 1. 60-Case Synthetic Control-Plane Evaluation (`app/eval_agents.py`)
-
-Run offline with:
-
-```bash
 .venv/bin/python -m app.eval_agents --output benchmarks/agent_eval_60.json
 ```
 
-60 cases across 6 categories (`standard_protection`, `metadata_only`, `negation_and_conflict`, `ambiguous_clarification`, `residual_face_retry` [7 recoverable + 3 unrecoverable fail-closed], `adversarial_and_guardrail`):
+**47 automated tests** cover tools, the two HTTP paths, mocked model calls, policy enforcement, interrupted execution and delivery failures. The separate [scenario harness](app/eval_agents.py) uses 10 cases each for standard protection, metadata only, conflicting instructions, clarification, residual detections and guardrails. It uses deterministic decisions and synthetic detector results.
 
-| Mode | Passed | Success Rate | False Accepts | Retry Recovered | Clarification Resolved | Avg Tool Calls | P50 / P95 Latency |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| `legacy_rules` | 31/60 | 51.67% | 17 | 0 | 0 | 5.17 | 0.02 / 0.02 ms |
-| `single_agent` | 50/60 | 83.33% | 10 | 0 | 10 | 4.77 | 51.95 / 68.70 ms |
-| `multi_agent` | **60/60** | **100.00%** | **0** | **7** | **10** | 5.88 | 95.73 / 136.65 ms |
+| Offline mode | Cases passed | False accepts¹ | Recovered by retry | Clarifications resolved |
+| --- | ---: | ---: | ---: | ---: |
+| `legacy_rules` | 31/60 | 17 | 0 | 0 |
+| `single_agent` | 50/60 | 10 | 0 | 10 |
+| `multi_agent` | 60/60 | 0 | 7 | 10 |
 
-*Notes*:
-- The table above uses deterministic offline `RuleBasedModelClient` to compare **control-plane behavior** (clarification loop, negation filtering, bounded retry, fail-closed rejection, zero candidate poisoning). It is **not** a claim of live LLM semantic accuracy or OpenCV detection recall.
-- Evaluation fairness: `single_agent` (`50/60`) vs `multi_agent` (`60/60`) isolates the ablation value of closed-loop verification retry + fail-closed receipt gating on the 10 `residual_face_retry` cases. A single agent wrapped in an external deterministic retry gate could recover those same cases; splitting into `Planner` / `Executor` / `Verifier` primarily enforces pre-approval read/write privilege separation and independent verification context.
+¹ Counts use each baseline's scripted checks. **60/60 does not mean 60 images were released.** In the ten residual cases, seven improve on retry and three must fail without releasing an output or staging learning candidates. That group accounts for the entire ten-case difference. The single-agent baseline lacks the same retry and rejection logic, so these numbers do not isolate the effect of splitting roles, measure live language understanding, or estimate real-world face recall.
 
-### 2. Opt-In Live DeepSeek Multi-Agent Verification (`deepseek-flash`)
+### Live model sample
 
-Verified end-to-end via `.venv/bin/python -m app.live_multi_agent_check --allow-external-api` (face boxes and first-pass residual re-detection are deterministic synthetic fixtures exercising **live DeepSeek tool-calling orchestration**, not real-world OpenCV de-identification recall):
+One recorded `deepseek-flash` run used the [opt-in multi-agent check](app/live_multi_agent_check.py). It made real model calls, but supplied synthetic face boxes and a controlled first-pass residual. The retry scenario raised strength from 15 to 29, produced zero EXIF entries and passed the event-chain check. A second request stopped for clarification before writing an output.
 
-| Scenario | Agent | Model Calls | Prompt Tokens | Completion Tokens | Total Tokens | LLM Latency |
-|---|---|---:|---:|---:|---:|---:|
-| **Multi-Agent + Retry** (`strength 15 → 29`, `EXIF=0`, `audit_valid=true`) | `planner` | 2 | 1,801 | 189 | 1,990 | 1,167.99 ms |
-| | `executor` | 8 | 13,900 | 570 | 14,470 | 5,276.07 ms |
-| | `verifier` | 4 | 5,344 | 303 | 5,647 | 2,077.31 ms |
-| | **Total** | **14** | **21,045** | **1,062** | **22,107** | **8,521.37 ms** |
-| **Ambiguous Subset** (`needs_clarification`, no output written) | `planner` | 2 | 1,777 | 181 | 1,958 | 1,684.25 ms |
+| Scenario | Role | Calls | Prompt tokens | Completion tokens | Total tokens | LLM time |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Retry | Planner | 2 | 1,801 | 189 | 1,990 | 1,167.99 ms |
+| Retry | Executor | 8 | 13,900 | 570 | 14,470 | 5,276.07 ms |
+| Retry | Verifier | 4 | 5,344 | 303 | 5,647 | 2,077.31 ms |
+| **Retry total** | | **14** | **21,045** | **1,062** | **22,107** | **8,521.37 ms** |
+| Clarification | Planner | 2 | 1,777 | 181 | 1,958 | 1,684.25 ms |
 
-- **Leakage check**: `host_path_leaked_in_steps = false`, `raw_exif_leaked_in_steps = false` across both scenarios.
-- **Architectural takeaway**: Within the live multi-agent retry run, `executor` consumed **65.5% of total tokens (`14,470 / 22,107`)** because every tool-calling turn re-sends tool schemas and prior context. For reference, the single-shot structured-intent smoke check (`app/live_check.py`) used **375 tokens / 502.42 ms** on a simpler metadata-only task (different task scope, not an apples-to-apples optimization ratio). Keeping LLMs focused on intent planning/clarification while delegating predictable execution steps to deterministic backend code substantially reduces repeated-turn token overhead.
+The Executor accounted for 65.5% of tokens **in this retry trace**. Repeated tool schemas and prior messages make it worth comparing the current loop with deterministic execution after planning. This was not a controlled cost comparison. Rule-mode telemetry is not API usage.
 
----
+## Model settings
 
-## Known Limitations & Claim Boundaries
+The default client needs neither an account nor a sibling repository. **Live calls send text to a provider and can incur charges.** Stop the existing server before switching modes. The startup script will not reconfigure a running process.
 
-This project is a **single-process local engineering demonstration**, not a hardened multi-tenant production security platform:
+| Start command | Single task | Conversation |
+| --- | --- | --- |
+| `PRIVACYOPS_USE_AGENTOPS=0 PRIVACYOPS_PLANNER=rules bash start_local.sh` | Rules | Rules |
+| `bash start_local.sh --agentops` | DeepSeek via sibling configuration | Rules |
+| `bash start_local.sh --agentops-all` | DeepSeek via sibling configuration | DeepSeek tool calls |
+| `bash start_local.sh` with explicit LLM settings below | DeepSeek structured intent | Chat completions with tools |
 
-- **Single-process concurrency & no auth**: Binds to `127.0.0.1` using an in-memory `_active_tasks` asyncio lock and SQLite WAL; no authentication, multi-tenant isolation, or multi-worker distributed locking.
-- **Application-layer path confinement, not OS sandboxing**: `assert_workspace_path` checks resolved paths against `workspaces/`, which is not a substitute for container, seccomp, or MicroVM kernel isolation.
-- **Thread-timeout semantics**: `asyncio.wait_for` stops awaiting worker threads after `TOOL_TIMEOUT_SECONDS=30`, but does not forcibly terminate synchronous C-extension calls (Pillow/OpenCV) already running inside a thread.
-- **Proxy privacy metric**: `face_detectability_reduction` measures re-detection changes using the same OpenCV Haar frontal+profile detector. It is a reproducible engineering proxy, not proof of robustness against modern deep face-recognition models or adversarial attacks.
-- **Hash-chain audit boundary**: SHA-256 event chaining detects partial row modification or broken links, but cannot prevent full-chain rewriting or tail truncation by an actor with direct write access to the SQLite file.
-- **Offline `rules` mode vs. live LLM**: Default `rules` mode uses a deterministic state-machine simulator (`RuleBasedModelClient`) to verify control-plane behavior (tool loops, clarification, policy gates, retries, evolution staging) without claiming LLM semantic generalization. Live LLM evaluation (`app/eval_intents.py --mode llm --allow-external-api`) requires user-supplied credentials and explicit opt-in.
-- **Receipt caching**: Idempotent tool-call caching reuses completed SQLite receipts, which is not strictly exactly-once if a process crashes after writing a file and before committing the receipt row; outputs in this workflow are deterministic isolated copies.
+**Sibling configuration.** The optional bridge reads DeepSeek settings from `../AgentOpsLab/.env`. It does not call another running backend. The [gateway](app/model_gateway.py) checks `AGENTOPS_LLM_PROVIDER`, `AGENTOPS_LLM_BASE_URL` and `AGENTOPS_LLM_API_KEY`. Clear session overrides before using the bridge so the [conversation client](agent/model_client.py) does not use a different endpoint, model or credential.
+
+```bash
+unset PRIVACYOPS_LLM_API_KEY PRIVACYOPS_LLM_MODEL PRIVACYOPS_LLM_BASE_URL
+bash start_local.sh --agentops-all
+```
+
+**Standalone DeepSeek.** Supply `PRIVACYOPS_LLM_API_KEY` privately through your environment or secret manager first. Select a model available to your account. The project does not load a local `.env` automatically. Do not paste a key into the repository, screenshots or a shell command saved in history.
+
+```bash
+unset PRIVACYOPS_LLM_BASE_URL
+export PRIVACYOPS_USE_AGENTOPS=0
+export PRIVACYOPS_PLANNER=llm
+export PRIVACYOPS_LLM_MODEL=deepseek-flash
+bash start_local.sh
+```
+
+The V2 gateway uses a fixed DeepSeek endpoint. `PRIVACYOPS_LLM_BASE_URL` overrides the **session client's full chat completions URL only**; it does not retarget V2. Do not mix an alternative provider's key with these two routes. For the optional live smoke test, use a clean shell with the sibling bridge configured and no session overrides, then run `.venv/bin/python -m app.live_multi_agent_check --allow-external-api`.
+
+### What leaves the machine?
+
+- **Offline:** the bundled rules client makes decisions locally. Uploaded files, reports and the database are still sensitive.
+- **Live single task:** the gateway passes the goal, a face count and EXIF/GPS presence flags as task data. The goal itself may contain personal information.
+- **Live conversation:** the model receives a richer text context. This can include history, approved preferences, task identifiers, relative paths, boxes, file digests, plans and tool observations. The image operations run locally; the client sends no image bytes. Workspace prefix cleanup is not general-purpose text redaction.
+
+Both clients reject redirects and cap response reads at 64 KiB. Provider problems do not silently switch an LLM session to rules. Keep the service on `127.0.0.1`: the workspace checks are application controls, not OS sandboxing. The local API includes an original-image download endpoint.
+
+## API reference
+
+See the [routes](app/main.py), [request models](app/schemas.py) and [running OpenAPI UI](http://127.0.0.1:8877/docs). Use multipart form fields for uploads and JSON for decisions: `{"decision":"approve"}` or `{"decision":"reject","note":"Wrong scope"}`.
+
+| Action | Route and behavior |
+| --- | --- |
+| Inspect a conversation | `GET /api/sessions/{sid}` returns the session, recent messages and associated task. |
+| Inspect or cancel | `GET /api/tasks/{tid}` or `POST /api/tasks/{tid}/cancel`. Check the current state before retrying. |
+| Resume a checkpoint | `POST /api/tasks/{tid}/resume`. This does not grant approval. |
+| Stream task events | `GET /api/tasks/{tid}/stream` uses SSE. Reconnecting starts at the beginning; deduplicate by event ID. |
+| Inspect files | `GET /api/tasks/{tid}/original`, `/output` or `/report` under the same task. |
+| Review knowledge | `GET /api/evolution/memories` and `GET /api/evolution/skills`. Memory actions: approve or quarantine. Skill actions: promote, quarantine or toggle. |
+| Run the legacy benchmark | `POST /api/benchmark` is **not** the 60-case evaluation. |
+
+## Troubleshooting
+
+| Symptom | Check |
+| --- | --- |
+| Port in use or unexpected mode | Stop your own previous instance. Set `export PRIVACYOPS_PORT=8899` before starting and use that port for the console, health endpoint and walkthrough. |
+| Upload rejected | Provide a nonempty JPEG, PNG, WebP or BMP. The upload limit is 12 MiB; image inspection checks format and a 40-million-pixel limit. |
+| HTTP 409 on approval | Read the task status. For `needs_clarification` reply without a file. Only `waiting_approval` accepts a decision. |
+| Output returns 404 | Inspect `status`, `error` and `calls`. Rejection, a failed check or an unfinished run may have no published result. |
+| Need more detail | Inspect `data/server.out` and `data/privacyops.log` locally. Do not upload raw logs, task records, private images or provider configuration. |
+
+For a source tour, follow [HTTP handlers](app/main.py) → [task engine](app/engine.py) → [coordinator](agent/coordinator.py) → [role definitions](agent/agents.py) → [tool registry](agent/tool_registry.py) → [verification](tools/verify.py). See the [Chinese walkthrough](README.zh-CN.md) for worked failure cases and a review checklist.
