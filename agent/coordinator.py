@@ -8,12 +8,13 @@ from typing import Any, Dict, Optional
 from app import db
 from app.config import WORKSPACES_DIR
 from app.planning_v2 import admit_plan
+from tools.common import file_sha256
 from .agents import EXECUTOR_SPEC, PLANNER_SPEC, VERIFIER_SPEC
 from .checkpoint import CheckpointStore
 from .context import ContextManager
 from .memory import MemoryService
 from .model_client import BaseModelClient, build_model_client
-from .policy import ExecutionPolicy
+from .policy import ExecutionPolicy, PolicyViolation
 from .runtime import AgentResult, AgentRuntime
 from .skill_learning import SkillLearningService
 from .tool_defs import create_default_registry
@@ -60,6 +61,15 @@ def _latest_tool_output(result: Optional[AgentResult], tool_name: str) -> Option
     for item in reversed(result.tool_results):
         if item.name == tool_name and item.ok and isinstance(item.output, dict):
             return item.output
+    return None
+
+
+def _latest_tool_output_multi(results: list[AgentResult], *tool_names: str) -> Optional[Dict[str, Any]]:
+    names = set(tool_names)
+    for result in reversed(results):
+        for item in reversed(result.tool_results):
+            if item.name in names and item.ok and isinstance(item.output, dict):
+                return item.output
     return None
 
 
@@ -300,22 +310,27 @@ class CoordinatorAgent:
         rel_protected = "output/protected.png"
         default_rel_final = rel_protected if plan["face_boxes"] else rel_private_copy
 
+        canonical_input = Path(task["input_path"]).resolve()
+        canonical_private_copy = private_copy.resolve()
+        canonical_protected = protected_output.resolve()
+        requires_face_protection = bool(plan.get("face_boxes"))
+        expected_final_path = canonical_protected if requires_face_protection else canonical_private_copy
+        expected_rel_final = rel_protected if requires_face_protection else rel_private_copy
+
         start_attempt = int((resume_state or {}).get("attempt", 0))
         current_strength = int((resume_state or {}).get("current_strength") or plan["protection_strength"])
         is_retry = bool((resume_state or {}).get("is_retry", False))
         retries_used = start_attempt if is_retry else 0
+        exec_runs: list[AgentResult] = []
         exec_result: Optional[AgentResult] = None
         verify_result: Optional[AgentResult] = None
         exec_telemetry = _empty_telemetry()
         verify_telemetry = _empty_telemetry()
 
-        raw_resume_final = (resume_state or {}).get("final_output")
-        if raw_resume_final:
-            rel_final = _relative_task_path(task_id, raw_resume_final)
-            final_output = resolve_task_path(task_id, rel_final)
-        else:
-            rel_final = default_rel_final
-            final_output = protected_output if plan["face_boxes"] else private_copy
+        # Backend deterministically determines the canonical deliverable path; model output cannot override it.
+        final_output = expected_final_path
+        rel_final = expected_rel_final
+        model_path_mismatch = False
 
         for attempt in range(start_attempt, self.max_retries + 1):
             extra_cp = {
@@ -344,16 +359,24 @@ class CoordinatorAgent:
                 checkpoint_phase="executing",
                 extra_checkpoint_state=extra_cp,
             )
+            exec_runs.append(exec_result)
             _add_telemetry(exec_telemetry, exec_result)
 
-            raw_final = exec_result.parsed.get("final_output") or default_rel_final
-            final_output = resolve_task_path(task_id, raw_final)
-            rel_final = _relative_task_path(task_id, str(final_output))
+            # Check whether the model claimed a deliverable path different from the canonical backend path.
+            declared_raw = exec_result.parsed.get("final_output")
+            if declared_raw:
+                try:
+                    resolved_declared = resolve_task_path(task_id, str(declared_raw))
+                    model_path_mismatch = resolved_declared != expected_final_path
+                except (PolicyViolation, ValueError):
+                    model_path_mismatch = True
+            else:
+                model_path_mismatch = False
 
             verify_ctx = {
                 "task_id": task_id,
                 "input_path": rel_input,
-                "final_output": rel_final,
+                "final_output": expected_rel_final,
                 "plan": plan,
                 "current_strength": current_strength,
             }
@@ -366,7 +389,7 @@ class CoordinatorAgent:
                 session_id=None,
                 use_cache=False,
                 checkpoint_phase="verifying",
-                extra_checkpoint_state={**extra_cp, "final_output": rel_final},
+                extra_checkpoint_state={**extra_cp, "final_output": expected_rel_final},
             )
             _add_telemetry(verify_telemetry, verify_result)
 
@@ -393,40 +416,89 @@ class CoordinatorAgent:
                         "attempt": attempt + 1,
                         "current_strength": current_strength,
                         "is_retry": True,
-                        "final_output": rel_final,
+                        "final_output": expected_rel_final,
                     },
                 )
                 continue
             break
 
-        # Strict Fail-Closed: require trusted ok=True tool receipts from the final Verifier pass.
-        # Never fall back to Executor's earlier check or model-authored JSON dicts.
-        trusted_verification = _latest_tool_output(verify_result, "verify_privacy")
+        # Strict Fail-Closed provenance binding:
+        # input -> strip_metadata -> (apply_face_protection) -> verify_privacy -> on-disk deliverable.
+        strip_receipt = _latest_tool_output_multi(exec_runs, "strip_metadata", "prepare_private_copy")
         trusted_protection = _latest_tool_output(exec_result, "apply_face_protection")
+        trusted_verification = _latest_tool_output(verify_result, "verify_privacy")
+
+        strip_chain_ok = (
+            isinstance(strip_receipt, dict)
+            and Path(str(strip_receipt.get("source_path", ""))).resolve() == canonical_input
+            and strip_receipt.get("source_sha256") == task["input_sha256"]
+            and Path(str(strip_receipt.get("output_path", ""))).resolve() == canonical_private_copy
+            and bool(strip_receipt.get("output_sha256"))
+        )
+
+        if requires_face_protection:
+            protect_chain_ok = (
+                strip_chain_ok
+                and isinstance(trusted_protection, dict)
+                and Path(str(trusted_protection.get("source_path", ""))).resolve() == canonical_private_copy
+                and trusted_protection.get("source_sha256") == strip_receipt.get("output_sha256")
+                and Path(str(trusted_protection.get("output_path", ""))).resolve() == canonical_protected
+                and int(trusted_protection.get("processed_faces", -1)) == len(plan["face_boxes"])
+                and trusted_protection.get("mode") == plan.get("protection_mode")
+                and int(trusted_protection.get("strength", -1)) == current_strength
+                and bool(trusted_protection.get("output_sha256"))
+            )
+            expected_output_sha256 = trusted_protection.get("output_sha256") if protect_chain_ok else None
+        else:
+            protect_chain_ok = strip_chain_ok
+            expected_output_sha256 = strip_receipt.get("output_sha256") if strip_chain_ok else None
+
         has_verification_receipt = isinstance(trusted_verification, dict)
-        output_exists = final_output.is_file()
-        protection_receipt_ok = (not plan.get("face_boxes")) or isinstance(trusted_protection, dict)
+        verify_binding_ok = (
+            has_verification_receipt
+            and bool(expected_output_sha256)
+            and Path(str(trusted_verification.get("original_path", ""))).resolve() == canonical_input
+            and trusted_verification.get("original_sha256") == task["input_sha256"]
+            and Path(str(trusted_verification.get("protected_path", ""))).resolve() == expected_final_path
+            and trusted_verification.get("protected_sha256") == expected_output_sha256
+        )
+
+        output_exists = expected_final_path.is_file() and canonical_input.is_file()
+        live_input_sha256 = file_sha256(canonical_input) if output_exists else ""
+        live_output_sha256 = file_sha256(expected_final_path) if output_exists else ""
+        disk_integrity_ok = (
+            output_exists
+            and live_input_sha256 == task["input_sha256"]
+            and live_output_sha256 == expected_output_sha256
+        )
 
         verification = trusted_verification or {}
         v_parsed = verify_result.parsed if verify_result else {}
         metadata_ok = has_verification_receipt and bool(verification.get("metadata_clean"))
         redetected_count = int(verification.get("redetected_face_count", 0)) if has_verification_receipt else -1
-        faces_ok = has_verification_receipt and ((not plan.get("face_boxes")) or (redetected_count == 0))
+        faces_ok = has_verification_receipt and ((not requires_face_protection) or (redetected_count == 0))
         verifier_passed = (v_parsed.get("passed") is True) and (not v_parsed.get("needs_retry"))
 
-        # Fail-closed gate: never publish outputs or stage Memory/Skill candidates if verification failed.
+        # Fail-closed gate: never publish outputs or stage Memory/Skill candidates if any binding or check fails.
         if not (
-            has_verification_receipt
-            and output_exists
-            and protection_receipt_ok
+            (not model_path_mismatch)
+            and protect_chain_ok
+            and verify_binding_ok
+            and disk_integrity_ok
             and metadata_ok
             and faces_ok
             and verifier_passed
         ):
-            if not has_verification_receipt:
+            if model_path_mismatch:
+                fail_reason = "模型声明的交付文件路径与后端受控输出路径不一致"
+            elif not protect_chain_ok:
+                fail_reason = "处理工具回执链路不完整或与批准计划/哈希不匹配"
+            elif not has_verification_receipt:
                 fail_reason = "缺少可信的 Verifier 复核工具回执（verify_privacy 未成功返回）"
-            elif not output_exists or not protection_receipt_ok:
-                fail_reason = "缺少可信的隐私处理输出文件或保护工具回执"
+            elif not verify_binding_ok:
+                fail_reason = "Verifier 复核的文件路径或 SHA-256 与处理产物不一致"
+            elif not disk_integrity_ok:
+                fail_reason = "交付文件在落盘校验时缺失或内容哈希已发生变化"
             elif not metadata_ok:
                 fail_reason = v_parsed.get("reason") or "输出图片元数据未清空"
             elif not faces_ok:
@@ -466,6 +538,7 @@ class CoordinatorAgent:
             )
             raise VerificationFailedError(fail_reason)
 
+        final_output = expected_final_path
         protection = trusted_protection or {
             "processed_faces": 0,
             "mode": "none",
@@ -496,6 +569,7 @@ class CoordinatorAgent:
             "telemetry": telemetry,
             "evidence": {
                 "input_sha256": task["input_sha256"],
+                "output_sha256": live_output_sha256,
                 "planner": plan.get("planner"),
                 "detector": "OpenCV Haar frontal+profile",
             },

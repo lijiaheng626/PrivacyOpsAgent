@@ -2,17 +2,17 @@
 
 A policy-gated multi-agent runtime for image privacy workflows built with **FastAPI**, **SQLite (WAL)**, **Pillow**, and **OpenCV**. It separates untrusted LLM tool decisions from deterministic server-side safety boundaries, combining multi-step ReAct orchestration with Copy-on-Write media protection, checkpoint recovery, auditability, and human-reviewed self-evolution.
 
-- **Multi-Agent ReAct Loop**: `CoordinatorAgent` orchestrates `Planner` (inspection, face detection, multi-turn clarification) → **Human Approval Gate** → `Executor` ↔ independent `Verifier` (output re-inspection, bounded strength-escalation retry `max_retries=1`, and **strict fail-closed rejection**: final completion requires a trusted `ok=True` `verify_privacy` tool receipt from `Verifier` plus a valid output file — model-authored JSON cannot bypass a failed or skipped verification tool call, and failed runs never stage Memory/Skill candidates).
+- **Multi-Agent ReAct Loop**: `CoordinatorAgent` orchestrates `Planner` (inspection, face detection, multi-turn clarification) → **Human Approval Gate** → `Executor` ↔ independent `Verifier` (output re-inspection, bounded strength-escalation retry `max_retries=1`, **cryptographic artifact-receipt binding**, and **strict fail-closed rejection**: the backend deterministically picks the deliverable from the approved plan and binds `input` → `strip_metadata` → `apply_face_protection` → `verify_privacy` → on-disk delivery by canonical path and SHA-256 digest; model-selected wrong paths, forged/skipped verification, or post-processing file tampering fail closed with zero Memory/Skill candidates staged).
 - **Deterministic Policy Guard (`ExecutionPolicy`)**: Virtual task-relative workspace paths (`input/source.png`, `output/private_copy.png`, `output/protected.png`) mapped and confined locally (`workspaces/<task_id>/`), sanitized tool results (zero host filesystem paths or raw EXIF values sent to LLMs), per-agent tool allowlists, `read-before-write` enforcement, Copy-on-Write protection (`source != destination`, original untouched, EXIF/GPS unconditionally stripped), and `15-call / 30s` hard execution bounds (`AGENT_TOOL_BUDGET=15`, `TOOL_TIMEOUT_SECONDS=30`).
 - **Resilience & Auditability**: Step-level `CheckpointStore` persistence and crash recovery, SHA-256 `(tool, args)` idempotent tool-call receipts, 3-stage token budget compaction (`TokenEstimator` + rolling summary), per-agent LLM call/token/latency telemetry (`planner` / `executor` / `verifier`), and SHA-256 hash-chained audit events (`prev_hash` → `event_hash`).
 - **Controlled Self-Evolution**: Post-task `MemoryService` reflections and `SkillLearningService` repeated-trajectory distillation (`Jaccard >= 0.8`, `success_count >= 2`) run **only after verified completion**, are staged strictly as candidates, scanned for secrets and prompt-injection patterns (`scan_knowledge`), and never enter future prompts without explicit 5-check human approval (`approve` / `promote` / `quarantine`).
-- **46 Automated Tests**: Unit, policy, fail-closed verification (including forged/skipped tool-receipt rejection), zero-path-leakage LLM mock, fault-injection recovery, multi-agent retry, evolution governance, and in-process FastAPI ASGI integration tests — runnable completely offline with zero external API keys or dataset downloads.
+- **47 Automated Tests**: Unit, policy, fail-closed verification (including forged/skipped tool receipts and artifact path/SHA-256 mismatch blocking), zero-path-leakage LLM mock, fault-injection recovery, multi-agent retry, evolution governance, and in-process FastAPI ASGI integration tests — runnable completely offline with zero external API keys or dataset downloads.
 
 ---
 
 ## Quick Verification & Local Run
 
-### 1. Setup & Run All 46 Automated Tests
+### 1. Setup & Run All 47 Automated Tests
 
 ```bash
 python3 -m venv .venv
@@ -23,7 +23,7 @@ python3 -m venv .venv
 Expected output:
 
 ```text
-Ran 46 tests in ~4.2s
+Ran 47 tests in ~4.6s
 OK
 ```
 
@@ -147,7 +147,7 @@ PrivacyOpsAgent/
 │   ├── test_v2.py                 # Gateway validation, budget gate, recovery, ASGI (25 tests)
 │   ├── test_agent_architecture.py # Policy guard, max_steps, multi-agent retry, sessions (5 tests)
 │   ├── test_evolution.py          # Memory guard, skill promotion, checkpoints, compaction (5 tests)
-│   └── test_p0_p1_upgrades.py     # Fail-closed verifier & receipt guard, zero path leak, telemetry, eval (5 tests)
+│   └── test_p0_p1_upgrades.py     # Fail-closed verifier, receipt/SHA-256 artifact binding, telemetry, eval (6 tests)
 ├── .env.example
 ├── requirements.txt
 ├── start_local.sh

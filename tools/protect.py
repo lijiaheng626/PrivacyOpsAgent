@@ -5,7 +5,7 @@ from typing import Any, Dict, List, Sequence
 
 from PIL import Image, ImageDraw, ImageFilter
 
-from .common import Box, assert_workspace_path
+from .common import Box, assert_workspace_path, file_sha256
 
 
 def _expanded_box(box: Sequence[int], width: int, height: int, scale: float = 1.18) -> Box:
@@ -65,7 +65,10 @@ def apply_face_protection(
     image.save(destination, format="PNG", optimize=True)
     protected_area = sum(bw * bh for _, _, bw, bh in processed)
     return {
+        "source_path": str(source),
+        "source_sha256": file_sha256(source),
         "output_path": str(destination),
+        "output_sha256": file_sha256(destination),
         "processed_faces": len(processed),
         "boxes": processed,
         "mode": mode,

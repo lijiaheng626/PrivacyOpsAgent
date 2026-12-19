@@ -6,7 +6,7 @@ from typing import Any, Dict
 import cv2
 import numpy as np
 
-from .common import assert_workspace_path
+from .common import assert_workspace_path, file_sha256
 from .detect import detect_faces
 from .inspect import inspect_media
 
@@ -28,6 +28,10 @@ def verify_privacy(original: Path, protected: Path, original_face_count: int) ->
     else:
         detection_reduction = 0.0
     return {
+        "original_path": str(original),
+        "original_sha256": file_sha256(original),
+        "protected_path": str(protected),
+        "protected_sha256": file_sha256(protected),
         "original_face_count": int(original_face_count),
         "metadata_clean": inspect_media(protected)["metadata"]["exif_count"] == 0,
         "redetected_face_count": after_count,

@@ -5,7 +5,7 @@ from typing import Any, Dict
 
 from PIL import Image
 
-from .common import assert_workspace_path
+from .common import assert_workspace_path, file_sha256
 
 
 def prepare_private_copy(source: Path, destination: Path) -> Dict[str, Any]:
@@ -16,7 +16,10 @@ def prepare_private_copy(source: Path, destination: Path) -> Dict[str, Any]:
         clean = image.convert("RGB")
         clean.save(destination, format="PNG", optimize=True)
     return {
+        "source_path": str(source),
+        "source_sha256": file_sha256(source),
         "output_path": str(destination),
+        "output_sha256": file_sha256(destination),
         "metadata_removed": True,
         "output_format": "PNG",
     }

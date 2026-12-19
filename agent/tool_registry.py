@@ -10,7 +10,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional
 
 from app import db
 from app.config import TOOL_TIMEOUT_SECONDS, WORKSPACES_DIR
-from tools.common import assert_workspace_path
+from tools.common import assert_workspace_path, file_sha256
 from .policy import ExecutionPolicy, PolicyViolation
 
 _PATH_ARG_KEYS = ("path", "source", "destination", "original", "protected")
@@ -101,6 +101,36 @@ def sanitize_for_model(task_id: str, value: Any) -> Any:
         return item
 
     return _clean(value)
+
+
+def _attach_artifact_binding(tool_name: str, resolved_args: Dict[str, Any], output: Any) -> Any:
+    """Bind mutating and verification tool receipts to canonical paths and SHA-256 digests."""
+    if not isinstance(output, dict):
+        return output
+    enriched = dict(output)
+    if tool_name in {"strip_metadata", "prepare_private_copy", "apply_face_protection"}:
+        src = resolved_args.get("source")
+        dst = resolved_args.get("destination")
+        if src:
+            enriched.setdefault("source_path", str(src))
+            if "source_sha256" not in enriched and Path(src).is_file():
+                enriched["source_sha256"] = file_sha256(Path(src))
+        if dst:
+            enriched.setdefault("output_path", str(dst))
+            if "output_sha256" not in enriched and Path(dst).is_file():
+                enriched["output_sha256"] = file_sha256(Path(dst))
+    elif tool_name == "verify_privacy":
+        orig = resolved_args.get("original")
+        prot = resolved_args.get("protected")
+        if orig:
+            enriched.setdefault("original_path", str(orig))
+            if "original_sha256" not in enriched and Path(orig).is_file():
+                enriched["original_sha256"] = file_sha256(Path(orig))
+        if prot:
+            enriched.setdefault("protected_path", str(prot))
+            if "protected_sha256" not in enriched and Path(prot).is_file():
+                enriched["protected_sha256"] = file_sha256(Path(prot))
+    return enriched
 
 
 def _tool_idempotency_key(name: str, args: Dict[str, Any]) -> str:
@@ -202,7 +232,7 @@ class ToolRegistry:
                     self.policy.mark_read(resolved_args["path"])
                 if tool.is_write_tool and "destination" in resolved_args:
                     self.policy.mark_read(resolved_args["destination"])
-                cached_out = cached["result"]
+                cached_out = _attach_artifact_binding(tool.name, resolved_args, cached["result"])
                 return ToolResult(
                     call_id=call.id,
                     name=tool.name,
@@ -221,7 +251,7 @@ class ToolRegistry:
                 asyncio.to_thread(tool.function, **resolved_args),
                 timeout=TOOL_TIMEOUT_SECONDS,
             )
-            output = _jsonable(output)
+            output = _attach_artifact_binding(tool.name, resolved_args, _jsonable(output))
             duration_ms = (time.perf_counter() - started) * 1000
             db.finish_tool_call(call_id, "completed", duration_ms, result=output)
             db.emit_event(
