@@ -1,0 +1,20 @@
+.venv/
+venv/
+__pycache__/
+.pycache/
+*.py[cod]
+.pytest_cache/
+.coverage
+.DS_Store
+
+.env
+.env.*
+!.env.example
+
+data/*
+workspaces/*
+!workspaces/.gitkeep
+benchmarks/*.json
+
+# Local unrelated study notes
+test.html

@@ -1,0 +1,450 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>PrivacyOps Agent</title>
+  <style>
+    :root {
+      --ink: #102a2a;
+      --muted: #617575;
+      --paper: #f4f6f0;
+      --card: rgba(255,255,252,.88);
+      --line: #dce5dc;
+      --green: #146b58;
+      --green-2: #0d4d40;
+      --mint: #dff4e9;
+      --amber: #b65f20;
+      --red: #a83b3b;
+      --shadow: 0 18px 60px rgba(24,62,54,.10);
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      color: var(--ink);
+      background:
+        radial-gradient(circle at 7% 3%, rgba(117,196,158,.24), transparent 31rem),
+        radial-gradient(circle at 95% 18%, rgba(236,186,116,.16), transparent 25rem),
+        var(--paper);
+      font-family: Inter, ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
+      min-height: 100vh;
+    }
+    button, input, textarea { font: inherit; }
+    button { cursor: pointer; }
+    .shell { max-width: 1280px; margin: 0 auto; padding: 34px 28px 70px; }
+    .topbar { display: flex; justify-content: space-between; gap: 20px; align-items: flex-start; margin-bottom: 28px; }
+    .eyebrow { color: var(--green); font-size: 12px; font-weight: 800; letter-spacing: .14em; text-transform: uppercase; }
+    h1 { font-family: Georgia, "Songti SC", serif; font-size: clamp(36px, 5vw, 66px); line-height: .96; margin: 10px 0 12px; letter-spacing: -.045em; }
+    .lead { max-width: 720px; color: var(--muted); font-size: 16px; line-height: 1.8; margin: 0; }
+    .health { display: flex; align-items: center; gap: 8px; background: var(--card); border: 1px solid var(--line); border-radius: 999px; padding: 9px 13px; white-space: nowrap; box-shadow: var(--shadow); font-size: 13px; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: #27a36d; box-shadow: 0 0 0 5px rgba(39,163,109,.12); }
+    .hero-grid { display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(300px, .75fr); gap: 18px; }
+    .card { background: var(--card); border: 1px solid rgba(207,222,210,.9); border-radius: 24px; box-shadow: var(--shadow); backdrop-filter: blur(14px); }
+    .composer { padding: 24px; }
+    .card-title { margin: 0 0 6px; font-size: 18px; }
+    .card-copy { color: var(--muted); font-size: 13px; margin: 0 0 18px; line-height: 1.65; }
+    .drop { display: grid; grid-template-columns: 132px 1fr; gap: 18px; border: 1px dashed #a9c4b5; background: rgba(231,244,234,.55); border-radius: 18px; padding: 14px; }
+    .preview { height: 112px; border-radius: 13px; display: grid; place-items: center; overflow: hidden; background: #dce9df; color: var(--green); text-align: center; font-weight: 700; font-size: 12px; }
+    .preview img { width: 100%; height: 100%; object-fit: cover; }
+    .file-label { display: flex; flex-direction: column; justify-content: center; gap: 8px; }
+    .file-button { display: inline-flex; width: max-content; padding: 8px 12px; border-radius: 999px; border: 1px solid #a3bdaf; background: white; color: var(--green-2); font-weight: 700; font-size: 13px; }
+    .filename { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+    textarea { width: 100%; min-height: 94px; resize: vertical; border: 1px solid var(--line); border-radius: 16px; padding: 14px 16px; margin-top: 14px; color: var(--ink); background: rgba(255,255,255,.82); outline: none; line-height: 1.55; }
+    textarea:focus { border-color: #74a990; box-shadow: 0 0 0 4px rgba(68,145,112,.09); }
+    .actions { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-top: 14px; }
+    .hint { color: var(--muted); font-size: 12px; }
+    .btn { border: 0; border-radius: 999px; padding: 10px 17px; font-weight: 800; transition: .18s ease; }
+    .btn:hover { transform: translateY(-1px); }
+    .btn-primary { color: white; background: var(--green); box-shadow: 0 8px 22px rgba(20,107,88,.20); }
+    .btn-soft { color: var(--green-2); background: var(--mint); }
+    .btn-danger { color: #8b2f2f; background: #f7dddd; }
+    .btn-ghost { color: var(--ink); background: white; border: 1px solid var(--line); }
+    .btn:disabled { opacity: .5; cursor: wait; transform: none; }
+    .side { padding: 22px; display: flex; flex-direction: column; justify-content: space-between; min-height: 100%; }
+    .metric-grid { display: grid; grid-template-columns: repeat(2,1fr); gap: 10px; }
+    .metric { padding: 15px; border-radius: 16px; background: rgba(243,247,241,.8); border: 1px solid #e1e9e1; }
+    .metric b { display: block; font-family: Georgia, serif; font-size: 28px; }
+    .metric span { color: var(--muted); font-size: 11px; }
+    .benchmark-result { margin-top: 14px; padding: 13px; border-left: 3px solid var(--green); background: #edf7ef; border-radius: 4px 12px 12px 4px; font-size: 12px; line-height: 1.65; }
+    .section-head { display: flex; justify-content: space-between; align-items: end; gap: 16px; margin: 34px 0 14px; }
+    .section-head h2 { font-family: Georgia, "Songti SC", serif; font-size: 28px; margin: 0; }
+    .section-head p { color: var(--muted); font-size: 13px; margin: 0; }
+    .task-grid { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: 15px; }
+    .task { overflow: hidden; transition: .2s ease; cursor: pointer; }
+    .task:hover { transform: translateY(-3px); border-color: #b8cfc0; }
+    .task-image { height: 170px; background: #dfe8df; position: relative; overflow: hidden; }
+    .task-image img { width: 100%; height: 100%; object-fit: cover; }
+    .task-image::after { content:""; position:absolute; inset:auto 0 0; height:55%; background:linear-gradient(transparent,rgba(9,30,26,.35)); pointer-events:none; }
+    .status { position: absolute; top: 12px; left: 12px; z-index: 1; padding: 6px 9px; border-radius: 999px; font-size: 11px; font-weight: 800; background: rgba(255,255,255,.9); }
+    .status.waiting_approval { color: var(--amber); }
+    .status.completed { color: var(--green); }
+    .status.failed, .status.rejected { color: var(--red); }
+    .task-body { padding: 16px; }
+    .task-goal { font-weight: 750; line-height: 1.45; min-height: 45px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+    .task-meta { display:flex; justify-content:space-between; color:var(--muted); font-size:11px; margin-top:14px; }
+    .empty { grid-column: 1/-1; padding: 46px; text-align:center; color:var(--muted); }
+    .modal { position: fixed; inset: 0; z-index: 20; display: none; background: rgba(6,24,20,.42); backdrop-filter: blur(6px); padding: 28px; overflow-y: auto; }
+    .modal.open { display: block; }
+    .panel { max-width: 1080px; margin: 0 auto; background: #f8faf6; border-radius: 28px; box-shadow: 0 24px 100px rgba(6,29,24,.30); overflow: hidden; }
+    .panel-head { display:flex; justify-content:space-between; gap:16px; align-items:flex-start; padding:24px 26px; border-bottom:1px solid var(--line); background:white; position:sticky; top:0; z-index:2; }
+    .panel-head h2 { margin: 5px 0 0; font-family:Georgia,"Songti SC",serif; font-size:26px; }
+    .close { border:0; background:#eef2ec; width:38px; height:38px; border-radius:50%; font-size:20px; }
+    .panel-content { padding: 22px; }
+    .detail-grid { display:grid; grid-template-columns: 1fr 1fr; gap:14px; }
+    .subcard { background:white; border:1px solid var(--line); border-radius:19px; padding:18px; }
+    .subcard h3 { margin:0 0 12px; font-size:15px; }
+    .image-pair { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+    .image-box { position:relative; aspect-ratio:4/3; border-radius:13px; background:#e6ece6; overflow:hidden; }
+    .image-box img { width:100%; height:100%; object-fit:contain; }
+    .image-box span { position:absolute; left:8px; top:8px; background:rgba(255,255,255,.9); border-radius:99px; padding:5px 8px; font-size:10px; font-weight:800; }
+    .tags { display:flex; flex-wrap:wrap; gap:7px; }
+    .tag { padding:6px 9px; border-radius:99px; background:#edf4ed; font-size:11px; }
+    .plan-actions { list-style:none; margin:0; padding:0; display:grid; gap:8px; }
+    .plan-actions li { display:grid; grid-template-columns:25px 1fr; gap:8px; padding:9px; border-radius:11px; background:#f3f6f1; font-size:12px; line-height:1.5; }
+    .order { width:22px;height:22px;border-radius:50%;background:var(--green);color:white;display:grid;place-items:center;font-size:10px;font-weight:800; }
+    .list { margin:0; padding-left:18px; color:var(--muted); font-size:12px; line-height:1.65; }
+    .approval-box { margin-bottom:14px; padding:16px; border-radius:17px; background:#fff3df; border:1px solid #efd2a8; }
+    .approval-box strong { display:block; margin-bottom:7px; }
+    .approval-actions { display:flex; gap:9px; margin-top:12px; }
+    .call { display:grid; grid-template-columns:1fr auto; gap:8px; padding:10px 0; border-top:1px solid #edf0eb; font-size:12px; }
+    .call:first-of-type { border-top:0; }
+    .call small { color:var(--muted); }
+    .timeline { display:grid; gap:11px; max-height:330px; overflow:auto; padding-right:6px; }
+    .event { border-left:2px solid #b8d6c5; padding-left:11px; font-size:12px; line-height:1.5; }
+    .event time { color:var(--muted); display:block; font-size:10px; }
+    .error { color:var(--red); background:#fbeaea; padding:11px; border-radius:11px; font-size:12px; overflow-wrap:anywhere; }
+    .toast { position:fixed; right:24px; bottom:24px; z-index:50; padding:12px 16px; border-radius:13px; color:white; background:#173b34; box-shadow:var(--shadow); transform:translateY(120px); transition:.22s ease; max-width:360px; font-size:13px; }
+    .toast.show { transform:translateY(0); }
+    .agent-grid { display:grid; grid-template-columns: 1.15fr .85fr; gap:18px; margin-top:24px; }
+    .chat-box { padding:22px; display:flex; flex-direction:column; gap:12px; }
+    .chat-messages { min-height:220px; max-height:360px; overflow:auto; display:flex; flex-direction:column; gap:10px; padding:12px; border-radius:16px; background:#f3f6f1; border:1px solid var(--line); }
+    .msg { padding:10px 14px; border-radius:14px; font-size:13px; line-height:1.55; max-width:86%; white-space:pre-wrap; }
+    .msg.user { align-self:flex-end; background:var(--green); color:white; }
+    .msg.assistant { align-self:flex-start; background:white; border:1px solid var(--line); color:var(--ink); }
+    .trace-box { padding:22px; }
+    .step-list { display:grid; gap:8px; max-height:360px; overflow:auto; margin-top:10px; }
+    .step-item { padding:10px 12px; border-radius:12px; background:#f3f6f1; border-left:3px solid var(--green); font-size:12px; line-height:1.45; }
+    .step-item.tool_call { border-left-color: var(--amber); }
+    .step-item.clarification { border-left-color: var(--red); }
+    .step-head { display:flex; justify-content:space-between; font-weight:700; margin-bottom:4px; }
+    @media(max-width:900px){ .hero-grid,.detail-grid,.agent-grid{grid-template-columns:1fr}.task-grid{grid-template-columns:repeat(2,1fr)}.topbar{flex-direction:column}.health{align-self:flex-start} }
+    @media(max-width:620px){ .shell{padding:22px 14px 50px}.task-grid{grid-template-columns:1fr}.drop{grid-template-columns:1fr}.preview{height:150px}.actions,.section-head{align-items:flex-start;flex-direction:column}.modal{padding:0}.panel{border-radius:0;min-height:100vh}.image-pair{grid-template-columns:1fr} }
+  </style>
+</head>
+<body>
+  <main class="shell">
+    <header class="topbar">
+      <div>
+        <div class="eyebrow">Local-first agent runtime</div>
+        <h1>PrivacyOps<br>Agent</h1>
+        <p class="lead">V2：结构化意图规划 → 服务端策略校验 → 人工审批 → 工具执行与验证。支持显式离线规则模式及可配置模型模式。</p>
+      </div>
+      <div class="health"><span class="dot"></span><span id="healthText">正在连接本地服务</span></div>
+    </header>
+
+    <section class="hero-grid">
+      <form class="card composer" id="createForm">
+        <h2 class="card-title">创建隐私处理任务</h2>
+        <p class="card-copy">不会覆盖原图。系统分析后会先暂停，只有你批准计划才会执行。</p>
+        <div class="drop">
+          <div class="preview" id="preview">JPG / PNG<br>WEBP / BMP</div>
+          <label class="file-label">
+            <input id="fileInput" name="file" type="file" accept="image/jpeg,image/png,image/webp,image/bmp" hidden required>
+            <span class="file-button">选择一张图片</span>
+            <span class="filename" id="fileName">最大 12 MB；只在本机处理</span>
+          </label>
+        </div>
+        <textarea id="goalInput" name="goal" required minlength="3">这张图片准备公开发布，请保护所有人脸、删除定位和设备信息，尽量保持整体画质。</textarea>
+        <div class="actions">
+          <span class="hint">离线模式无需 Key · 模型模式会发送文字目标与统计摘要，不发送图片 · 工具预算 8 次</span>
+          <button class="btn btn-primary" id="submitBtn" type="submit">分析并生成计划</button>
+        </div>
+      </form>
+
+      <aside class="card side">
+        <div>
+          <h2 class="card-title">运行证据</h2>
+          <p class="card-copy">这里展示后端真实状态，不是写死的演示数字。</p>
+          <div class="metric-grid">
+            <div class="metric"><b id="taskCount">0</b><span>总任务</span></div>
+            <div class="metric"><b id="doneCount">0</b><span>已完成</span></div>
+            <div class="metric"><b id="waitCount">0</b><span>待审批</span></div>
+            <div class="metric"><b id="callCount">0</b><span>工具调用</span></div>
+          </div>
+          <div class="benchmark-result" id="benchmarkResult">这里运行的是 V1 规则回归检查，不是大模型效果评测。V2 评测使用命令行 app.eval_intents。</div>
+        </div>
+        <button class="btn btn-soft" id="benchmarkBtn" type="button">运行 V1 规则回归检查</button>
+      </aside>
+    </section>
+
+    <section class="agent-grid">
+      <div class="card chat-box">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px">
+          <div>
+            <h2 class="card-title">多轮对话式 Agent 工作台（ReAct + Multi-Agent）</h2>
+            <p class="card-copy" style="margin-bottom:0">支持意图澄清追问、Planner/Executor/Verifier 协同与人工审批。</p>
+          </div>
+          <button class="btn btn-ghost" id="newSessionBtn" type="button">新建会话</button>
+        </div>
+        <div class="chat-messages" id="chatMessages">
+          <div class="msg assistant">你好！我是 PrivacyOps Agent。请先选择一张图片并发送你的隐私处理需求（例如：“只保护路人”体验多轮澄清，或“全部人脸马赛克”）。</div>
+        </div>
+        <div id="sessionApprovalBar" style="display:none" class="approval-box">
+          <strong>Planner Agent 已生成计划，等待审批</strong>
+          <div class="approval-actions">
+            <button class="btn btn-primary" id="sessionApproveBtn" type="button">批准并调度执行</button>
+            <button class="btn btn-danger" id="sessionRejectBtn" type="button">拒绝</button>
+          </div>
+        </div>
+        <form id="sessionForm" style="display:grid;gap:10px">
+          <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+            <label class="file-button" style="cursor:pointer">
+              <input id="sessionFileInput" type="file" accept="image/jpeg,image/png,image/webp,image/bmp" hidden>
+              <span>选择/更换图片</span>
+            </label>
+            <span class="filename" id="sessionFileName">未选择新图片</span>
+          </div>
+          <div style="display:flex;gap:10px">
+            <input id="sessionMsgInput" type="text" placeholder="输入需求或回复 Agent 的澄清问题..." required style="flex:1;border:1px solid var(--line);border-radius:999px;padding:10px 16px;background:white">
+            <button class="btn btn-primary" id="sessionSendBtn" type="submit">发送</button>
+          </div>
+        </form>
+      </div>
+
+      <div class="card trace-box">
+        <h2 class="card-title">Agent ReAct 推理与工具轨迹</h2>
+        <p class="card-copy">展示 Planner / Executor / Verifier 的实时决策与工具调用结果。</p>
+        <div class="step-list" id="agentStepList"><div class="hint">发送会话消息后，这里将显示多 Agent 逐步执行轨迹。</div></div>
+      </div>
+    </section>
+
+    <div class="section-head">
+      <div><h2>自进化与知识治理中心</h2><p>运行后提炼的长期记忆与重复成功 Skill 均先生成候选，经安全扫描与人工审核后才注入 Agent 上下文。</p></div>
+      <button class="btn btn-ghost" id="refreshEvoBtn" type="button">刷新治理状态</button>
+    </div>
+    <section class="agent-grid" style="margin-top:0">
+      <div class="card trace-box">
+        <h2 class="card-title">受控长期记忆（Memory）</h2>
+        <p class="card-copy">防投毒审核：仅 active 记忆参与召回，candidate/quarantined 不会污染上下文。</p>
+        <div class="step-list" id="memoryPanel"><div class="hint">暂无记忆记录，完成一次对话任务后将自动提炼记忆候选。</div></div>
+      </div>
+      <div class="card trace-box">
+        <h2 class="card-title">工作流自进化（Skill Learning）</h2>
+        <p class="card-copy">重复成功 >= 2 次的轨迹聚合成 ready 候选，审核晋升后供 Planner 复用。</p>
+        <div class="step-list" id="skillPanel"><div class="hint">暂无 Skill 候选或已安装技能。</div></div>
+      </div>
+    </section>
+
+    <div class="section-head">
+      <div><h2>任务运行台</h2><p>点击任务查看结构化计划、工具调用与哈希审计链。</p></div>
+      <button class="btn btn-ghost" id="refreshBtn" type="button">刷新</button>
+    </div>
+    <section class="task-grid" id="taskGrid"><div class="card empty">还没有任务，先上传一张图片。</div></section>
+  </main>
+
+  <div class="modal" id="modal">
+    <div class="panel">
+      <header class="panel-head"><div><div class="eyebrow" id="detailStatus">TASK</div><h2 id="detailTitle">任务详情</h2></div><button class="close" id="closeModal">×</button></header>
+      <div class="panel-content" id="detailContent"></div>
+    </div>
+  </div>
+  <div class="toast" id="toast"></div>
+
+  <script>
+    const $ = (s) => document.querySelector(s);
+    const statusLabel = {analyzing:'正在分析',waiting_approval:'等待审批',queued:'等待执行',running:'正在执行',completed:'已完成',failed:'失败',rejected:'已拒绝',cancelled:'已取消'};
+    let currentTaskId = null;
+    let currentSessionId = null;
+    let refreshTimer = null;
+
+    const esc = (value='') => String(value).replace(/[&<>'"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[c]));
+    function notify(message){ const node=$('#toast'); node.textContent=message; node.classList.add('show'); setTimeout(()=>node.classList.remove('show'),2600); }
+    async function api(url, options={}){ const res=await fetch(url,options); if(!res.ok){ let msg=`请求失败 ${res.status}`; try{const d=await res.json();msg=d.detail||msg}catch{} throw new Error(msg)} return res.json(); }
+    function shortTime(iso){ if(!iso)return ''; return new Date(iso).toLocaleString('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'}); }
+
+    async function loadHealth(){
+      try{
+        const h=await api('/api/health');
+        const taskMode=h.planner.mode==='llm' ? h.planner.model+'（外发文字与检测摘要）' : '本地规则';
+        $('#healthText').textContent='任务：'+taskMode+' · 对话：'+(h.session_mode==='llm'?'模型（外发上下文）':'本地规则');
+        $('#taskCount').textContent=h.stats.tasks; $('#doneCount').textContent=h.stats.completed; $('#waitCount').textContent=h.stats.waiting_approval; $('#callCount').textContent=h.stats.tool_calls;
+      }catch(e){ $('#healthText').textContent='本地服务未连接'; }
+    }
+
+    async function loadTasks(){
+      try{
+        const tasks=await api('/api/tasks');
+        const grid=$('#taskGrid');
+        if(!tasks.length){ grid.innerHTML='<div class="card empty">还没有任务，先上传一张图片。</div>'; return; }
+        grid.innerHTML=tasks.map(t=>{
+          const faces=t.plan?.face_boxes?.length;
+          return `<article class="card task" onclick="openTask('${t.id}')">
+            <div class="task-image"><img loading="lazy" src="/api/tasks/${t.id}/original"><span class="status ${t.status}">${esc(statusLabel[t.status]||t.status)}</span></div>
+            <div class="task-body"><div class="task-goal">${esc(t.goal)}</div><div class="task-meta"><span>${faces===undefined?'构建上下文中':`检测 ${faces} 张人脸`}</span><span>${shortTime(t.created_at)}</span></div></div>
+          </article>`;
+        }).join('');
+      }catch(e){ notify(e.message); }
+    }
+
+    function renderDetail(t){
+      $('#detailStatus').textContent=statusLabel[t.status]||t.status;
+      $('#detailTitle').textContent=t.goal;
+      const plan=t.plan;
+      const result=t.result;
+      const receipt=plan?.planner;
+      const evidence=receipt?.source==='llm'
+        ? '<div class="subcard" style="grid-column:1/-1"><strong>DeepSeek 规划回执</strong> · '
+          +esc(receipt.provider_model || receipt.model)+' · '+esc(receipt.usage?.total_tokens ?? '未返回')
+          +' tokens · '+esc(receipt.latency_ms ?? '—')+' ms</div>'
+        : '';
+      const cpBanner=(t.checkpoint && t.status!=='completed' && t.status!=='rejected' && t.status!=='cancelled') ? `<div class="approval-box" style="background:#edf7ef;border-color:#9ac9b2"><strong>检测到任务检查点（Seq #${t.checkpoint.sequence} · ${esc(t.checkpoint.phase||'')}）</strong><div class="approval-actions"><button class="btn btn-primary" onclick="resumeTask('${t.id}')">从检查点恢复执行</button></div></div>` : '';
+      const approval= t.status==='waiting_approval' ? `<div class="approval-box"><strong>计划已暂停，等待你的决定</strong><div>系统将创建输出副本、删除元数据，并按计划处理检测到的人脸。原图不会被覆盖。</div><div class="approval-actions"><button class="btn btn-primary" onclick="decideTask('approve')">批准执行</button><button class="btn btn-danger" onclick="decideTask('reject')">拒绝</button></div></div>` : '';
+      const images=`<div class="subcard" style="grid-column:1/-1"><h3>输入与输出</h3><div class="image-pair"><div class="image-box"><span>原图</span><img src="/api/tasks/${t.id}/original"></div><div class="image-box"><span>${result?'隐私输出':'等待执行'}</span>${result?`<img src="/api/tasks/${t.id}/output">`:'<div style="display:grid;place-items:center;height:100%;color:#617575;font-size:12px">批准计划后生成</div>'}</div></div>${result?`<div class="actions"><span class="hint">元数据已删除 · 输出为独立 PNG 副本</span><span><a class="btn btn-soft" href="/api/tasks/${t.id}/output">下载图片</a> <a class="btn btn-ghost" href="/api/tasks/${t.id}/report">下载报告</a></span></div>`:''}</div>`;
+      const planHtml=plan?`<div class="subcard"><h3>结构化执行计划</h3><div class="tags"><span class="tag">风险 ${esc(plan.risk_level)}</span><span class="tag">${esc(plan.protection_mode)}</span><span class="tag">强度 ${plan.protection_strength}</span><span class="tag">预计 ${plan.estimated_tool_calls} 次工具</span></div><ol class="plan-actions" style="margin-top:12px">${plan.actions.map(a=>`<li><span class="order">${a.order}</span><span><b>${esc(a.tool)}</b><br>${esc(a.reason)}</span></li>`).join('')}</ol></div>`:'<div class="subcard"><h3>结构化执行计划</h3><p class="card-copy">正在检查媒体与人脸区域……</p></div>';
+      const limits=plan?`<div class="subcard"><h3>假设与边界</h3><ul class="list">${[...plan.assumptions,...plan.limitations].map(x=>`<li>${esc(x)}</li>`).join('')}</ul></div>`:'';
+      const metric=result?`<div class="subcard"><h3>验证结果</h3><div class="metric-grid"><div class="metric"><b>${result.protection.processed_faces}</b><span>处理人脸</span></div><div class="metric"><b>${Math.round(result.verification.face_detectability_reduction*100)}%</b><span>可检测性下降代理值</span></div><div class="metric"><b>${Math.round(result.verification.mean_visual_change*1000)/10}%</b><span>全图平均变化</span></div><div class="metric"><b>${t.tool_calls}/${t.tool_budget}</b><span>工具预算</span></div></div><p class="card-copy" style="margin-top:12px">${esc(result.verification.claim_boundary)}</p></div>`:'';
+      const calls=`<div class="subcard"><h3>工具调用治理</h3>${t.calls.length?t.calls.map(c=>`<div class="call"><div><b>${esc(c.tool_name)}</b><br><small>${esc(c.status)} · 幂等键 ${esc(c.idempotency_key.slice(0,10))}</small></div><span>${c.duration_ms==null?'—':Math.round(c.duration_ms)+' ms'}</span></div>`).join(''):'<p class="card-copy">还没有工具调用。</p>'}</div>`;
+      const events=`<div class="subcard"><h3>审计时间线</h3><div class="timeline">${t.events.slice().reverse().map(e=>`<div class="event"><b>${esc(e.message)}</b><time>${shortTime(e.created_at)} · ${esc(e.event_hash.slice(0,12))}</time></div>`).join('')}</div><button class="btn btn-ghost" style="margin-top:12px" onclick="verifyAudit()">验证哈希链</button></div>`;
+      const error=t.error?`<div class="error" style="grid-column:1/-1">${esc(t.error)}</div>`:'';
+      $('#detailContent').innerHTML=cpBanner+approval+`<div class="detail-grid">${error}${evidence}${images}${planHtml}${limits}${metric}${calls}${events}</div>`;
+    }
+
+    async function openTask(id){ currentTaskId=id; $('#modal').classList.add('open'); await refreshDetail(); }
+    async function refreshDetail(){ if(!currentTaskId)return; try{const t=await api(`/api/tasks/${currentTaskId}`);renderDetail(t)}catch(e){notify(e.message)} }
+    async function decideTask(decision){
+      try{ await api(`/api/tasks/${currentTaskId}/decision`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({decision,note:'通过本地控制台确认'})}); notify(decision==='approve'?'计划已批准，开始执行':'计划已拒绝'); await Promise.all([refreshDetail(),loadTasks(),loadHealth()]); }catch(e){notify(e.message)}
+    }
+    async function verifyAudit(){ try{const r=await api(`/api/tasks/${currentTaskId}/audit/verify`);notify(r.valid?`审计链完整，共 ${r.count} 条事件`:`审计链异常：${r.reason}`)}catch(e){notify(e.message)} }
+
+    $('#fileInput').addEventListener('change',e=>{ const f=e.target.files[0]; if(!f)return; $('#fileName').textContent=`${f.name} · ${(f.size/1024/1024).toFixed(2)} MB`; const url=URL.createObjectURL(f); $('#preview').innerHTML=`<img src="${url}" alt="preview">`; });
+    $('#createForm').addEventListener('submit',async e=>{
+      e.preventDefault(); const file=$('#fileInput').files[0]; if(!file){notify('请先选择一张图片');return}
+      const btn=$('#submitBtn'); btn.disabled=true; btn.textContent='正在创建任务…';
+      const form=new FormData(); form.append('file',file); form.append('goal',$('#goalInput').value);
+      try{const t=await api('/api/tasks',{method:'POST',body:form});notify('任务已创建，正在分析');await Promise.all([loadTasks(),loadHealth()]);openTask(t.id)}catch(err){notify(err.message)}finally{btn.disabled=false;btn.textContent='分析并生成计划'}
+    });
+    $('#benchmarkBtn').addEventListener('click',async()=>{ const btn=$('#benchmarkBtn');btn.disabled=true;btn.textContent='正在运行…';try{const r=await api('/api/benchmark',{method:'POST'});$('#benchmarkResult').innerHTML=`<b>${r.passed_cases}/${r.total_cases} 通过 · ${(r.pass_rate*100).toFixed(0)}%</b><br>${esc(r.notes[0])}`;notify('Benchmark 已完成')}catch(e){notify(e.message)}finally{btn.disabled=false;btn.textContent='运行无数据集 Benchmark'} });
+    $('#refreshBtn').addEventListener('click',()=>Promise.all([loadTasks(),loadHealth(),refreshDetail()]));
+    $('#closeModal').addEventListener('click',()=>{$('#modal').classList.remove('open');currentTaskId=null});
+    $('#modal').addEventListener('click',e=>{if(e.target===$('#modal')){$('#modal').classList.remove('open');currentTaskId=null}});
+    window.openTask=openTask; window.decideTask=decideTask; window.verifyAudit=verifyAudit;
+
+    async function ensureSession(){
+      if(currentSessionId) return currentSessionId;
+      const s=await api('/api/sessions',{method:'POST'});
+      currentSessionId=s.id;
+      return currentSessionId;
+    }
+
+    function renderSessionState(data){
+      const box=$('#chatMessages');
+      if(data.messages && data.messages.length){
+        box.innerHTML=data.messages.map(m=>`<div class="msg ${esc(m.role)}">${esc(m.content)}</div>`).join('');
+        box.scrollTop=box.scrollHeight;
+      }
+      const task=data.task;
+      $('#sessionApprovalBar').style.display=(task && task.status==='waiting_approval')?'block':'none';
+      const stepsEl=$('#agentStepList');
+      if(task && task.steps && task.steps.length){
+        stepsEl.innerHTML=task.steps.map(s=>`<div class="step-item ${esc(s.action_type)}"><div class="step-head"><span>#${s.step_number} · ${esc(s.agent_name)} (${esc(s.action_type)})</span><span>${s.duration_ms==null?'':Math.round(s.duration_ms)+' ms'}</span></div><div>${esc(s.content)}</div></div>`).join('');
+      }
+    }
+
+    $('#sessionFileInput').addEventListener('change',e=>{
+      const f=e.target.files[0];
+      $('#sessionFileName').textContent=f?`${f.name} · ${(f.size/1024/1024).toFixed(2)} MB`:'未选择新图片';
+    });
+
+    $('#newSessionBtn').addEventListener('click',async()=>{
+      const s=await api('/api/sessions',{method:'POST'});
+      currentSessionId=s.id;
+      $('#sessionFileInput').value='';
+      $('#sessionFileName').textContent='未选择新图片';
+      $('#sessionApprovalBar').style.display='none';
+      $('#chatMessages').innerHTML='<div class="msg assistant">新会话已创建！请选择图片并描述你的隐私处理需求。</div>';
+      $('#agentStepList').innerHTML='<div class="hint">等待发送消息...</div>';
+      notify('已开启新会话');
+    });
+
+    $('#sessionForm').addEventListener('submit',async e=>{
+      e.preventDefault();
+      const msg=$('#sessionMsgInput').value.trim();
+      if(!msg) return;
+      const btn=$('#sessionSendBtn'); btn.disabled=true; btn.textContent='思考中…';
+      try{
+        const sid=await ensureSession();
+        const form=new FormData();
+        form.append('message',msg);
+        const f=$('#sessionFileInput').files[0];
+        if(f) form.append('file',f);
+        const res=await api(`/api/sessions/${sid}/messages`,{method:'POST',body:form});
+        $('#sessionMsgInput').value='';
+        $('#sessionFileInput').value='';
+        $('#sessionFileName').textContent='已关联当前会话图片';
+        renderSessionState(res);
+        await Promise.all([loadTasks(),loadHealth()]);
+      }catch(err){notify(err.message)}
+      finally{btn.disabled=false;btn.textContent='发送'}
+    });
+
+    async function decideSession(decision){
+      if(!currentSessionId) return;
+      try{
+        const res=await api(`/api/sessions/${currentSessionId}/approval`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({decision,note:'通过对话工作台确认'})});
+        renderSessionState(res);
+        await Promise.all([loadTasks(),loadHealth(),loadEvolution()]);
+        notify(decision==='approve'?'多 Agent 执行完成':'已拒绝计划');
+      }catch(err){notify(err.message)}
+    }
+    $('#sessionApproveBtn').addEventListener('click',()=>decideSession('approve'));
+    $('#sessionRejectBtn').addEventListener('click',()=>decideSession('reject'));
+
+    async function resumeTask(id){
+      try{ await api(`/api/tasks/${id}/resume`,{method:'POST'}); notify('已从检查点恢复执行'); await Promise.all([refreshDetail(),loadTasks(),loadHealth(),loadEvolution()]); }catch(e){notify(e.message)}
+    }
+    async function loadEvolution(){
+      try{
+        const [memData, skillData] = await Promise.all([api('/api/evolution/memories'), api('/api/evolution/skills')]);
+        const allMems = [...(memData.candidate||[]), ...(memData.active||[]), ...(memData.quarantined||[])];
+        const memEl = $('#memoryPanel');
+        memEl.innerHTML = allMems.length ? allMems.map(m => {
+          const flagged = m.risk_flags && (m.risk_flags.sensitive_information || m.risk_flags.prompt_injection);
+          const btns = m.status==='candidate'
+            ? `<button class="btn btn-soft" style="padding:5px 10px;font-size:11px" onclick="approveMemory('${m.id}')">审核采纳</button> <button class="btn btn-danger" style="padding:5px 10px;font-size:11px" onclick="quarantineMemory('${m.id}')">隔离</button>`
+            : m.status==='active'
+            ? `<button class="btn btn-danger" style="padding:5px 10px;font-size:11px" onclick="quarantineMemory('${m.id}')">隔离</button>` : '';
+          return `<div class="step-item ${flagged?'clarification':''}"><div class="step-head"><span>[${esc(m.status)}] ${esc(m.title)}</span><span>${flagged?'⚠️ 风险标记':'✓ 扫描通过'}</span></div><div>${esc(m.summary)}</div><div style="margin-top:6px">${btns}</div></div>`;
+        }).join('') : '<div class="hint">暂无记忆记录，完成一次对话任务后将自动提炼记忆候选。</div>';
+
+        const skillItems = [...(skillData.candidates||[]), ...(skillData.skills||[])];
+        const skEl = $('#skillPanel');
+        skEl.innerHTML = skillItems.length ? skillItems.map(s => {
+          const isInstalled = s.source_candidate_id !== undefined;
+          let btns = '';
+          if(!isInstalled && s.status==='ready'){
+            btns = `<button class="btn btn-soft" style="padding:5px 10px;font-size:11px" onclick="promoteSkill('${s.id}')">审核晋升</button> <button class="btn btn-danger" style="padding:5px 10px;font-size:11px" onclick="quarantineSkill('${s.id}')">隔离</button>`;
+          } else if(isInstalled){
+            btns = `<button class="btn btn-ghost" style="padding:5px 10px;font-size:11px" onclick="toggleSkill('${esc(s.name)}', ${s.status!=='active'})">${s.status==='active'?'停用':'启用'}</button>`;
+          }
+          const badge = isInstalled ? `Skill · ${s.status}` : `候选 · ${s.status} (${s.success_count||1}/2)`;
+          return `<div class="step-item"><div class="step-head"><span>[${esc(badge)}] ${esc(s.title||s.name)}</span><span>${esc((s.tool_sequence||[]).join(' → '))}</span></div><div>${esc(s.description||'')}</div><div style="margin-top:6px">${btns}</div></div>`;
+        }).join('') : '<div class="hint">暂无 Skill 候选或已安装技能。</div>';
+      }catch(e){}
+    }
+
+    const defaultChecks = {relevance:true,source:true,applicability:true,sensitive_information:true,prompt_injection:true};
+    async function approveMemory(id){ try{ await api(`/api/evolution/memories/${id}/approve`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({reviewer:'local-operator',checks:defaultChecks})}); notify('记忆已审核激活'); await loadEvolution(); }catch(e){notify(e.message)} }
+    async function quarantineMemory(id){ try{ await api(`/api/evolution/memories/${id}/quarantine`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({reason:'控制台人工隔离'})}); notify('记忆已隔离'); await loadEvolution(); }catch(e){notify(e.message)} }
+    async function promoteSkill(id){ try{ await api(`/api/evolution/skills/${id}/promote`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({reviewer:'local-operator',checks:defaultChecks})}); notify('Skill 已晋升启用'); await loadEvolution(); }catch(e){notify(e.message)} }
+    async function quarantineSkill(id){ try{ await api(`/api/evolution/skills/${id}/quarantine`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({reason:'控制台人工隔离'})}); notify('Skill 候选已隔离'); await loadEvolution(); }catch(e){notify(e.message)} }
+    async function toggleSkill(name, enabled){ try{ await api(`/api/evolution/skills/${name}/toggle`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled})}); notify(enabled?'已启用 Skill':'已停用 Skill'); await loadEvolution(); }catch(e){notify(e.message)} }
+
+    $('#refreshEvoBtn').addEventListener('click', loadEvolution);
+    window.resumeTask=resumeTask; window.approveMemory=approveMemory; window.quarantineMemory=quarantineMemory;
+    window.promoteSkill=promoteSkill; window.quarantineSkill=quarantineSkill; window.toggleSkill=toggleSkill;
+
+    async function tick(){await Promise.all([loadTasks(),loadHealth(),refreshDetail(),loadEvolution()]);}
+    tick(); refreshTimer=setInterval(tick,2500);
+  </script>
+</body>
+</html>
